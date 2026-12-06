@@ -1,8 +1,8 @@
-name: Build the BCD 0.1.1000 display fix
+name: Build BCD with Titanfall 2 offline play
 'on':
   push:
     branches:
-    - codex/bcd-template-display
+    - codex/titanfall2-offline
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -21,14 +21,14 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        base=fc77e294477580f6ec499476efada76d3e46c957
-        run_id=47649378390
+        base=87265b95fc93db1d52a5780bb4b1b3e0c4290ebe
+        run_id=47650217313
         echo "hit=false" >> "$GITHUB_OUTPUT"
-        # This applies only to the workflow-only correction immediately after this build.
+        # Reuse the same native libraries only for a Swift or host-test change on this base.
         parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
         [ "$parent" = "$base" ] || exit 0
         files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
-        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        if grep -Ev '^(app/Madeira/([^/]+/)*[^/]+\.swift|tests/host/[^/]+\.(swift|py)|\.github/workflows/build-patched\.yml)$' <<< "$files" | grep -q .; then exit 0; fi
         [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
         for attempt in $(seq 1 90); do
           status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="wine") | (.conclusion // .status)')
@@ -386,14 +386,14 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        base=fc77e294477580f6ec499476efada76d3e46c957
-        run_id=47649378390
+        base=87265b95fc93db1d52a5780bb4b1b3e0c4290ebe
+        run_id=47650217313
         echo "hit=false" >> "$GITHUB_OUTPUT"
-        # This applies only to the workflow-only correction immediately after this build.
+        # Reuse the same native libraries only for a Swift or host-test change on this base.
         parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
         [ "$parent" = "$base" ] || exit 0
         files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
-        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        if grep -Ev '^(app/Madeira/([^/]+/)*[^/]+\.swift|tests/host/[^/]+\.(swift|py)|\.github/workflows/build-patched\.yml)$' <<< "$files" | grep -q .; then exit 0; fi
         [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
         for attempt in $(seq 1 90); do
           status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="fex") | (.conclusion // .status)')
@@ -553,14 +553,14 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        base=fc77e294477580f6ec499476efada76d3e46c957
-        run_id=47649378390
+        base=87265b95fc93db1d52a5780bb4b1b3e0c4290ebe
+        run_id=47650217313
         echo "hit=false" >> "$GITHUB_OUTPUT"
-        # This applies only to the workflow-only correction immediately after this build.
+        # Reuse the same native libraries only for a Swift or host-test change on this base.
         parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
         [ "$parent" = "$base" ] || exit 0
         files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
-        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        if grep -Ev '^(app/Madeira/([^/]+/)*[^/]+\.swift|tests/host/[^/]+\.(swift|py)|\.github/workflows/build-patched\.yml)$' <<< "$files" | grep -q .; then exit 0; fi
         [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
         for attempt in $(seq 1 90); do
           status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="dxmt") | (.conclusion // .status)')
@@ -883,14 +883,14 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        base=fc77e294477580f6ec499476efada76d3e46c957
-        run_id=47649378390
+        base=87265b95fc93db1d52a5780bb4b1b3e0c4290ebe
+        run_id=47650217313
         echo "hit=false" >> "$GITHUB_OUTPUT"
-        # This applies only to the workflow-only correction immediately after this build.
+        # Reuse the same native libraries only for a Swift or host-test change on this base.
         parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
         [ "$parent" = "$base" ] || exit 0
         files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
-        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        if grep -Ev '^(app/Madeira/([^/]+/)*[^/]+\.swift|tests/host/[^/]+\.(swift|py)|\.github/workflows/build-patched\.yml)$' <<< "$files" | grep -q .; then exit 0; fi
         [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
         for attempt in $(seq 1 90); do
           status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="pairing") | (.conclusion // .status)')
@@ -979,6 +979,8 @@ jobs:
         esac
         echo "n=$n" >> "$GITHUB_OUTPUT"
         echo "::notice::build $n (GitHub run #${{ github.run_number }})"
+    - name: Test Titanfall 2 offline launch without EA or a game process
+      run: python3 tests/host/check-ea-offline.py
     - name: Check the template migration
       shell: bash
       run: |
@@ -1166,7 +1168,7 @@ jobs:
         out="$GITHUB_WORKSPACE/output"
         mkdir -p "$out"
         python3 tools/ota-variants.py package "$built" "$RUNNER_TEMP/package" 1000
-        mv "$RUNNER_TEMP/package/Madeira-0.1.1000-unsigned.ipa" "$out/BCD-template-display.ipa"
+        mv "$RUNNER_TEMP/package/Madeira-0.1.1000-unsigned.ipa" "$out/BCD-Titanfall2-offline.ipa"
         staged="$RUNNER_TEMP/package/ipa-variants/Madeira/Payload/Madeira.app"
         codesign --verify --strict "$staged"
         for part in . PlugIns/MadeiraJITHelper.appex PlugIns/MadeiraMemoryHost.appex; do
@@ -1175,12 +1177,12 @@ jobs:
           python3 -c 'import plistlib,sys; from pathlib import Path; a,b=[plistlib.loads(Path(p).read_bytes()) for p in sys.argv[1:]]; assert a==b, "release entitlements differ"' "$RUNNER_TEMP/new.plist" "$RUNNER_TEMP/original.plist"
         done
         cd "$out"
-        unzip -tq BCD-template-display.ipa
-        shasum -a 256 BCD-template-display.ipa > BCD-template-display.ipa.sha256
-        cat BCD-template-display.ipa.sha256
+        unzip -tq BCD-Titanfall2-offline.ipa
+        shasum -a 256 BCD-Titanfall2-offline.ipa > BCD-Titanfall2-offline.ipa.sha256
+        cat BCD-Titanfall2-offline.ipa.sha256
     - uses: actions/upload-artifact@v4
       with:
-        name: BCD-template-display-unsigned
+        name: BCD-Titanfall2-offline-unsigned
         path: output/
         retention-days: 7
         compression-level: 0

@@ -56,6 +56,7 @@ enum BCDGameState: Hashable {
 
 struct BCDGame: Identifiable, Hashable {
     /// The built-in Windows environment is a utility, not a game.
+    var supportsOfflinePlay = false
     var isWindowsDesktop = false
     var id: String
     var title: String
@@ -84,7 +85,7 @@ struct BCDGame: Identifiable, Hashable {
     var added: Int? = nil
 
     static func == (a: BCDGame, b: BCDGame) -> Bool {
-        a.id == b.id && a.title == b.title && a.store == b.store && a.state == b.state && a.size == b.size
+        a.supportsOfflinePlay == b.supportsOfflinePlay && a.id == b.id && a.title == b.title && a.store == b.store && a.state == b.state && a.size == b.size
             && a.place == b.place && a.lastPlayed == b.lastPlayed && a.minutesPlayed == b.minutesPlayed
             && a.coverArt == b.coverArt && a.headerArt == b.headerArt && a.heroArt == b.heroArt
             && a.logoArt == b.logoArt && a.autoTuned == b.autoTuned
@@ -162,6 +163,7 @@ struct BCDSystemStatus: Hashable {
 
 @MainActor protocol BCDActions: AnyObject {
     func play(_ game: BCDGame)
+    func playOffline(_ game: BCDGame)
     func install(_ game: BCDGame, place: BCDInstallPlace)
     func update(_ game: BCDGame)
     func uninstall(_ game: BCDGame)
@@ -179,6 +181,7 @@ struct BCDSystemStatus: Hashable {
 }
 
 extension BCDActions {
+    func playOffline(_ game: BCDGame) {}
     func openStoreTool(_ store: BCDStoreFront) {}
 }
 

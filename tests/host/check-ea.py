@@ -138,7 +138,7 @@ require('guard !bound, EALibrary.enabled' in hooks, 'the change signal binds to 
 require('BCDEASignal.shared.subject.eraseToAnyPublisher()' in hooks and 'EALibrary' not in function_body(hooks, 'var eaChanges').replace('var eaChanges', ''),
         'the store\'s change publisher touches no EA model at start')
 content = (app / 'ContentView.swift').read_text()
-require('guard !EALibrary.enabled || EALibrary.shared.preLaunch(entry, retry: { startLibraryEntry(entry) }) else { return }' in content,
+require('guard (!EALibrary.enabled && !offline) || EALibrary.shared.preLaunch(entry, offline: offline, retry: { startLibraryEntry(entry, offline: offline) }) else { return }' in content,
         'ContentView: the one start guard, behind the switch')
 require(code_of(content).count('EALibrary') == 2, 'ContentView names EALibrary in that one guard only')
 store = (app / 'BCDLiveStore.swift').read_text()
@@ -178,7 +178,7 @@ names = re.search(r'static let environmentNames = \[(.*?)\]', library, re.S)
 require(names is not None, 'EALibrary names the EA environment')
 if names:
     listed = set(re.findall(r'"([A-Za-z]+)"', names.group(1)))
-    block = re.search(r'let environment: \[String: String\] = \[(.*?)\n        \]', library, re.S)
+    block = re.search(r'let environment: \[String: String\](.*?)Self\.clearEnvironment\(\)', library, re.S)
     used = set(re.findall(r'"([A-Za-z]+)": ', block.group(1))) if block else set()
     require(block is not None and used == listed, f'the launch environment and the cleared list are the same ({len(listed)} names)')
     for name in ('EALsxPort', 'EARtPLaunchCode', 'ContentId', 'EALaunchUserAuthToken', 'EAAccessTokenJWS', 'EALicenseToken', 'EAGenericAuthToken'):
