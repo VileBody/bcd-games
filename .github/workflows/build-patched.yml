@@ -1,0 +1,982 @@
+name: Build the BCD 0.1.1000 display fix
+'on':
+  push:
+    branches:
+    - codex/bcd-template-display
+  workflow_dispatch: {}
+permissions:
+  contents: read
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+jobs:
+  wine:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Check the iPad SDK
+      shell: bash
+      run: |
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-version
+    - name: Unpack pinned dependencies from the official source release
+      shell: bash
+      run: |
+        set -euo pipefail
+        file="$RUNNER_TEMP/BCD-source.tar.xz"
+        curl --fail --location --retry 4 -o "$file" https://github.com/thebcd69/bcd-games/releases/download/v0.1.1000/BCD-source.tar.xz
+        echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
+        tar -xJf "$file" --strip-components 1 bcd-0.1.1000/wine
+        rm "$file"
+    - name: Install newer bison (macOS ships an ancient 2.3)
+      run: |
+        brew install bison
+        echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+    - name: Install llvm (need lld/llvm-dlltool for aarch64-windows PE cross target)
+      run: |
+        brew install llvm lld
+        echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+        echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+    - name: Work around wine's uncommitted arm64ec_x64_export_iat.c
+      shell: bash
+      run: |
+        F=wine/dlls/ntdll/arm64ec_x64_export_iat.c
+        if [ -f "$F" ]; then
+          echo "::notice::$F is present upstream now -- this step can go"
+        else
+          printf '/* placeholder: see build-ipa.yml; PE-side only, never compiled here */\n' > "$F"
+          echo "::warning::$F missing from the wine fork -- empty placeholder written for makedep"
+        fi
+        # dlls/ntdll/unix/sync.c includes build/madeira_cfg.h BEFORE config.h,
+        # on purpose (ml1122: Wine's headers ban strncpy by macro). makedep
+        # treats that ordering as fatal, so configure never writes a
+        # Makefile. Upstream builds from a long-configured tree and never
+        # meets it. Make that one sanity check a warning.
+        MD=wine/tools/makedep.c
+        python3 - "$MD" <<'PYEOF'
+        import sys
+        p = sys.argv[1]
+        s = open(p).read()
+        old = 'fatal_error( "%s must be included before other headers\\n", file->name );'
+        new = ('fprintf( stderr, "%s:%d: warning: %s must be included before other headers '
+               '(madeira-bcd CI: not fatal)\\n", input_file_name, input_line, file->name );')
+        if new in s:
+            print("makedep: already patched")
+        elif s.count(old) == 1:
+            open(p, "w").write(s.replace(old, new))
+            print("makedep: config.h ordering check is now a warning")
+        else:
+            print("::error::makedep.c anchor not found -- wine moved, review this step")
+            sys.exit(1)
+        # The WoW64 series' wine (125hz pr/wow64-core) includes Madeira's
+        # iOS shim headers (ios_fastsync.h, ios_srv_stats.h, ...) by bare
+        # name; the iOS builds find them with -I build/ntdll-unix/shims,
+        # makedep does not and stops configure. They are outside the tree
+        # like a system header, so skip them the way makedep skips those.
+        s = open(p).read()
+        old = '    if (make->external) return NULL; /* ignore missing files in external libs */\n'
+        new = old + ('    if (!strncmp( source->name, "ios_", 4 )) return NULL;  '
+                     '/* madeira-bcd CI: build/ntdll-unix/shims */\n')
+        if new in s:
+            print("makedep: ios_* shims already skipped")
+        elif s.count(old) == 1:
+            open(p, "w").write(s.replace(old, new))
+            print("makedep: missing ios_* shim headers are skipped")
+        else:
+            print("::error::makedep.c external-lib anchor not found -- wine moved, review this step")
+            sys.exit(1)
+        PYEOF
+    - name: 'Build native wine (for host-side tools: widl/wrc/wmc)'
+      run: |
+        cd wine
+        mkdir -p build-native
+        cd build-native
+        # LOCAL (x86_64 Mac): an x86_64 host's configure defaults to a 32-bit Wine,
+        # which macOS cannot build ("gcc -m32 works... no"); arm64 hosts are 64-bit.
+        W64=""; [ "$(uname -m)" = x86_64 ] && W64=--enable-win64
+        ../configure $W64 > "$GITHUB_WORKSPACE/wine-native-configure.log" 2>&1 || true
+        # Only the host tools and the generated headers are used from this
+        # tree. A full host build also compiles the iOS-only unix sources
+        # for macOS, and one failure there used to stop make before widl.
+        N=$(sysctl -n hw.ncpu)
+        { make -j"$N" __tools__ && make -j"$N" include; } > "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 \
+          || make -k -j"$N" >> "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 || true
+    - name: Configure wine (build-macos, cross)
+      run: |
+        cd wine
+        mkdir -p build-macos
+        cd build-macos
+        ../configure --enable-win64 --disable-tests \
+          CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0" \
+          CROSSCC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0" \
+          --host=aarch64-apple-darwin --build=x86_64-apple-darwin \
+          --with-wine-tools="$GITHUB_WORKSPACE/wine/build-native" \
+          --without-freetype --without-fontconfig \
+          --without-x --without-opengl --without-vulkan \
+          --without-gnutls --without-pcsclite --without-usb \
+          --without-v4l2 --without-gphoto --without-inotify \
+          --without-sane --without-pulse --without-alsa --without-oss \
+          --without-capi --without-cups --without-krb5 --without-ldap \
+          --without-netapi --without-sdl --without-udev --without-unwind \
+          > "$GITHUB_WORKSPACE/wine-configure.log" 2>&1 || true
+    - name: Generate cross-tree headers and patch config.h for iOS SDK
+      shell: bash
+      run: |
+        make -C wine/build-macos include -j"$(sysctl -n hw.ncpu)" > "$GITHUB_WORKSPACE/make-include.log" 2>&1 || true
+        cp -n wine/build-native/include/*.h wine/build-macos/include/ 2>/dev/null || true
+        CFG=wine/build-macos/include/config.h
+        {
+          echo ""
+          echo "/* iOS SDK fixups appended by CI */"
+          echo "#undef HAVE_GETATTRLIST"
+          echo "/* pipe2() is new in iOS 27's libc: with the iOS 27 SDK configure finds it, the app"
+          echo " * imports it weakly, and on iOS 26 and older the call goes to address 0 and every game"
+          echo " * launch crashes in server_pipe (0.1.682, iPadOS 26.6.2 crash reports). The app runs"
+          echo " * on iOS 18 and later: use pipe() + FD_CLOEXEC, as Wine does without pipe2. */"
+          echo "#undef HAVE_PIPE2"
+          echo "#ifndef D_TAPE"
+          echo "#define D_TAPE 1"
+          echo "#endif"
+          echo "#ifndef D_DISK"
+          echo "#define D_DISK 2"
+          echo "#endif"
+          echo "#ifndef D_TTY"
+          echo "#define D_TTY 3"
+          echo "#endif"
+          echo ""
+          echo "/* Wine configure runs --without-gnutls here (the host has no"
+          echo " * gnutls for the iOS sysroot), so config.h defines neither of"
+          echo " * these. But dlls/bcrypt/gnutls.c is wrapped head-to-toe in"
+          echo " * #ifdef HAVE_GNUTLS_CIPHER_INIT and dlls/secur32/schannel_gnutls.c"
+          echo " * in #ifdef SONAME_LIBGNUTLS -- undefined, both compile to an"
+          echo " * EMPTY object, __wine_unix_call_funcs is never emitted, and the"
+          echo " * app link dies on _bcrypt_unix_call_funcs / _secur32_unix_call_funcs."
+          echo " * We link toolchains/gnutls-ios statically and ios_gnutls_shim.h"
+          echo " * rewrites dlopen/dlsym onto a static symtab, so the soname string"
+          echo " * is only ever pattern-matched, never actually dlopen()ed. */"
+          echo "#ifndef SONAME_LIBGNUTLS"
+          echo "#define SONAME_LIBGNUTLS \"libgnutls.so.30\""
+          echo "#endif"
+          echo "#ifndef HAVE_GNUTLS_CIPHER_INIT"
+          echo "#define HAVE_GNUTLS_CIPHER_INIT 1"
+          echo "#endif"
+        } >> "$CFG"
+        if [ -f wine/build-macos/include/dwrite.h ]; then
+          echo "::notice::dwrite.h present in cross tree"
+        else
+          echo "::error::dwrite.h STILL MISSING"
+          LS=$(ls wine/build-native/include/ 2>&1 | head -40 | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+          echo "::error::native include dir :: $LS"
+          T=$(tail -n 20 "$GITHUB_WORKSPACE/make-include.log" 2>/dev/null | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+          echo "::error::make include tail :: $T"
+        fi
+    - name: Clone freetype 2.13.3
+      run: git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git research/freetype
+    - name: Build freetype-ios
+      run: bash build/freetype-ios/build.sh
+    - name: Build GnuTLS stack for iOS
+      run: bash build/gnutls-ios/build.sh
+    - name: Verify GnuTLS iOS headers and libs
+      shell: bash
+      run: |
+        set +e
+        shopt -s nullglob
+        LIBS=(toolchains/gnutls-ios/lib/*.a)
+        echo "gnutls-ios libs: ${#LIBS[@]}"
+        ls toolchains/gnutls-ios/include/gnutls/gnutls.h 2>&1
+        if [ ! -f toolchains/gnutls-ios/include/gnutls/gnutls.h ]; then
+          echo "::error::gnutls headers missing -- bcrypt/secur32 unixlibs will not link"
+          exit 1
+        fi
+    - name: Build FFmpeg
+      shell: bash
+      run: |
+        bash build/ffmpeg/build.sh
+    - name: Apply the release source patches
+      shell: bash
+      run: |
+        python3 tools/patch-wine-guest-log.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-guest-log-tag.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-guest-log-service.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-guest-log-renpy.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-guest-log-trace.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-guest-log-redact.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-guest-log-secrets.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-guest-log-ring.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-file-trace.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-file-census.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-globalroot.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-gl-null-sync.py wine
+        python3 tools/patch-wine-app-local-dll.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-file-info-fstat.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-hide-host-version-plist.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-dir-storm.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-file-xattr-one-list.py wine/dlls/ntdll/unix/file.c
+        python3 tools/patch-wine-dns-trace.py wine/dlls/ws2_32/unixlib.c
+        python3 tools/patch-wine-dns-refuse-crash.py wine/dlls/ws2_32/unixlib.c
+        python3 tools/patch-wine-d3dx9-volume-resource.py wine
+        python3 tools/patch-wine-xaudio2-callbacks.py wine
+        python3 tools/patch-wine-vkd3d-point-ident.py wine
+        python3 tools/patch-wine-vkd3d-register-target.py wine
+        python3 tools/patch-wine-vkd3d-keyword-names.py wine
+        python3 tools/patch-wine-d3dx-hresult.py wine
+        python3 tools/patch-wine-d3dcompile-diag.py wine
+        python3 tools/patch-wine-vkd3d-hlsl-fail-dump.py wine
+        python3 tools/patch-wine-vkd3d-half-arithmetic.py wine
+        python3 tools/patch-wine-vkd3d-loop-fallback.py wine
+        python3 tools/patch-wine-rpc-np-diag.py wine
+        python3 tools/patch-wine-cpu-error-diag.py wine
+        python3 tools/patch-wine-msgbox-timeout.py wine
+        python3 tools/patch-wine-wintrust-diag.py wine
+        python3 tools/patch-wine-wintrust-root-pin.py wine
+        python3 tools/patch-wine-mf-session-keep-node.py wine
+        python3 tools/patch-wine-wmreader-compressed-streams.py wine
+        python3 tools/patch-wine-mfplat-d3d9-discard-copy.py wine
+        python3 tools/patch-ntdll-unix-dbg-write-hook.py wine/dlls/ntdll/unix/debug.c
+        python3 tools/patch-wine-waiter-read.py wine/dlls/ntdll/unix/sync.c
+        python3 tools/patch-wine-lock-orphan.py wine/dlls/ntdll/unix/sync.c
+        python3 tools/patch-wine-lock-orphan-default.py wine/dlls/ntdll/unix/sync.c
+        python3 tools/patch-wine-orphan-safe-read.py wine/dlls/ntdll/unix/sync.c
+        python3 tools/patch-wine-yield-mode.py wine/dlls/ntdll/unix/sync.c
+        python3 tools/patch-wine-sleep-kernel-apc.py wine/dlls/ntdll/unix/sync.c
+        python3 tools/patch-wine-overlapped-system-apc.py wine
+        python3 tools/patch-wine-woa-recheck.py wine/dlls/ntdll/sync.c wine/dlls/ntdll/unix/sync.c
+        python3 tools/patch-wine-woa-wake-order.py wine/dlls/ntdll/sync.c
+        python3 tools/patch-wine-avail-phys.py wine/dlls/ntdll/unix/system.c
+        python3 tools/patch-wine-iokit-string.py wine/dlls/ntdll/unix/system.c
+        python3 tools/patch-wine-vulkan-wow64.py
+    - name: Build ntdll-unix
+      continue-on-error: true
+      run: bash build/ntdll-unix/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/ntdll.log"; exit ${PIPESTATUS[0]}
+    - name: Build base libwineserver.a from wine/server sources
+      shell: bash
+      run: |
+        SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+        BD="$GITHUB_WORKSPACE/build/wineserver"
+        OBJ="$BD/obj"
+        mkdir -p "$OBJ/base"
+        FLAGS=(-arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 -O2
+          -I"$GITHUB_WORKSPACE/wine/include" -I"$GITHUB_WORKSPACE/wine/include/wine"
+          -I"$GITHUB_WORKSPACE/wine/build-macos/include"
+          -I"$BD" -I"$GITHUB_WORKSPACE/wine/server"
+          -I"$GITHUB_WORKSPACE/build/ntdll-unix/shims"
+          -include "$BD/config_ios.h" -include stdarg.h
+          -include "$BD/unicode_fix.h" -include "$BD/wineserver_ios_kill.h"
+          -DBINDIR=\"/usr/local/bin\" -DDATADIR=\"/usr/local/share\"
+          -D__WINESRC__ -DWINE_IOS=1 -Dmain=wineserver_main
+          -Wno-implicit-function-declaration)
+        OK=0; BAD=0; BADLIST=""
+        for src in "$GITHUB_WORKSPACE"/wine/server/*.c; do
+          n=$(basename "$src" .c)
+          if xcrun -sdk iphoneos clang "${FLAGS[@]}" -c "$src" -o "$OBJ/base/$n.o" 2>"$OBJ/base/$n.err"; then
+            OK=$((OK+1))
+          else
+            BAD=$((BAD+1)); BADLIST="$BADLIST $n"
+          fi
+        done
+        echo "base compile: $OK ok, $BAD failed:$BADLIST"
+        echo "::notice::base wineserver compile :: $OK ok, $BAD failed:$BADLIST"
+        ar rcs "$OBJ/libwineserver.a" "$OBJ"/base/*.o
+        echo "::notice::base libwineserver.a $(wc -c < "$OBJ/libwineserver.a" | tr -d ' ') bytes"
+        # surface the first few real failures so we can judge if any matter
+        M=0
+        for f in $(grep -rl "error:" "$OBJ/base" --include="*.err" 2>/dev/null | head -3); do
+          M=$((M+1))
+          MSG=$(grep -m3 -A3 "error:" "$f" | head -c 1200 | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+          echo "::error::base compile error in $f :: $MSG"
+        done
+    - name: Build wineserver
+      continue-on-error: true
+      run: bash build/wineserver/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/wineserver.log"; exit ${PIPESTATUS[0]}
+    - name: Apply the release source patches
+      shell: bash
+      run: |
+        python3 tools/patch-wine-vulkan-suboptimal.py
+        python3 tools/patch-wine-vulkan-frame-ring.py
+        python3 tools/patch-wine-vulkan-fps-cap.py
+        python3 tools/patch-wine-enumfonts-facename.py wine
+    - name: Build win32u-unix
+      continue-on-error: true
+      run: bash build/win32u-unix/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/win32u.log"; exit ${PIPESTATUS[0]}
+    - name: Collect wine-libs
+      shell: bash
+      run: |
+        tar -czf "$RUNNER_TEMP/wine-libs.tgz" app/Madeira/lib{win32u_unix,ntdll_unix,wineserver,gmp,gnutls,hogweed,nettle,avformat,avcodec,avutil,swresample}.a
+    - uses: actions/upload-artifact@v4
+      with:
+        name: wine-libs
+        path: ${{ runner.temp }}/wine-libs.tgz
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+    - name: Show compiler failures
+      if: failure()
+      shell: bash
+      run: |
+        for f in *.log; do
+          [ -f "$f" ] || continue
+          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
+        done
+        df -h .
+  fex:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Check the iPad SDK
+      shell: bash
+      run: |
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-version
+    - name: Unpack pinned dependencies from the official source release
+      shell: bash
+      run: |
+        set -euo pipefail
+        file="$RUNNER_TEMP/BCD-source.tar.xz"
+        curl --fail --location --retry 4 -o "$file" https://github.com/thebcd69/bcd-games/releases/download/v0.1.1000/BCD-source.tar.xz
+        echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
+        tar -xJf "$file" --strip-components 1 bcd-0.1.1000/FEX
+        rm "$file"
+    - name: Patch FEX IOS_RPM_GUARD for the system-allocator branch
+      shell: bash
+      run: |
+        python3 - FEX/FEXCore/Source/Utils/AllocatorHooks.cpp <<'PYEOF'
+        import sys
+        p = sys.argv[1]
+        s = open(p).read()
+        guard = "#ifndef IOS_RPM_GUARD\n#define IOS_RPM_GUARD() ((void)0)\n#endif\n"
+        anchor = "size_t malloc_usable_size(void* ptr) {\n  IOS_RPM_GUARD();"
+        if guard in s:
+            print("AllocatorHooks.cpp: already patched")
+        elif s.count(anchor) >= 1:
+            # Twice: the allocator and system-allocator branches. In the first
+            # the macro already exists, so the #ifndef is inert there.
+            open(p, "w").write(s.replace(anchor, guard + anchor))
+            print("AllocatorHooks.cpp: IOS_RPM_GUARD fallback added")
+        elif "IOS_RPM_GUARD" not in s:
+            print("AllocatorHooks.cpp: no IOS_RPM_GUARD any more -- step can go")
+        else:
+            print("::error::AllocatorHooks.cpp anchor moved -- review this step")
+            sys.exit(1)
+        PYEOF
+    - name: Guard FEX diagnostic probes for the iOS static-lib target
+      run: python3 tools/patch-fex-ios-probes.py
+    - name: Build FEX for iOS
+      continue-on-error: true
+      shell: bash
+      run: |
+        # Apple builds skip Source/ (Linux-only tools) via `if (NOT APPLE)`,
+        # so only the libraries Xcode links get built.
+        # CMAKE_SYSTEM_NAME=iOS puts CMake in cross mode, where it does not
+        # infer CMAKE_SYSTEM_PROCESSOR -- FEX's CMakeLists.txt:89 then does
+        # string(TOLOWER) on an empty value and aborts with "Unsupported
+        # processor type ." Its regex accepts ^aarch64.
+        cmake -S FEX -B FEX/build-ios -G Ninja \
+          -DCMAKE_SYSTEM_NAME=iOS \
+          -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+          -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_MACOSX_BUNDLE=OFF \
+          -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DBUILD_THUNKS=OFF \
+          -DENABLE_LTO=OFF -DENABLE_CCACHE=OFF \
+          -DTUNE_CPU=generic -DTUNE_ARCH=generic \
+          -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON \
+          > "$GITHUB_WORKSPACE/fex-cfg.log" 2>&1
+        # Explicit targets: `all` would also build FEXCore_shared, which we
+        # don't link and which needs dylib settings iOS won't give us.
+        cmake --build FEX/build-ios -j"$(sysctl -n hw.ncpu)" \
+          --target FEXCore FEXCore_Base JemallocLibs \
+                   cephes_128bit softfloat_3e fmt xxhash \
+          -- -k 0 > "$GITHUB_WORKSPACE/fex-build.log" 2>&1
+    - name: Verify FEX iOS archives
+      continue-on-error: true
+      shell: bash
+      run: |
+        set +e
+        OK=1
+        for a in FEXCore/Source/libFEXCore.a FEXCore/Source/libFEXCore_Base.a \
+                 FEXCore/Source/libJemallocLibs.a External/cephes/libcephes_128bit.a \
+                 External/fmt/libfmt.a External/SoftFloat-3e/libsoftfloat_3e.a \
+                 External/xxhash/cmake_unofficial/libxxhash.a; do
+          if [ -f "FEX/build-ios/$a" ]; then
+            echo "  OK   $a ($(wc -c < "FEX/build-ios/$a" | tr -d ' ') bytes)"
+          else
+            echo "  MISS $a"; OK=0
+          fi
+        done
+        if [ "$OK" -eq 0 ]; then
+          for L in fex-cfg fex-build; do
+            if [ -f "$L.log" ]; then
+              # Compiler errors beat a blind tail: the real cause is usually
+              # hundreds of lines above the end of a ninja log.
+              E=$(grep -E "error:|CMake Error" "$L.log" | head -40)
+              [ -n "$E" ] || E=$(tail -n 40 "$L.log")
+              echo "::error::$L.log :: $(printf '%s' "$E" | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")"
+            else
+              echo "::error::$L.log MISSING"
+            fi
+          done
+          exit 1
+        fi
+        echo "::notice::all 7 FEX archives present"
+    - name: Collect fex-libs
+      shell: bash
+      run: |
+        find FEX/build-ios -type f \( -name '*.a' -o -name '*.inc' -o -name '*.inl' -o -name '*.h' -o -name '*.hpp' \) > "$RUNNER_TEMP/fex-inputs"
+        tar -czf "$RUNNER_TEMP/fex-libs.tgz" -T "$RUNNER_TEMP/fex-inputs"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: fex-libs
+        path: ${{ runner.temp }}/fex-libs.tgz
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+    - name: Show compiler failures
+      if: failure()
+      shell: bash
+      run: |
+        for f in *.log; do
+          [ -f "$f" ] || continue
+          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
+        done
+        df -h .
+  dxmt:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Check the iPad SDK
+      shell: bash
+      run: |
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-version
+    - name: Unpack pinned dependencies from the official source release
+      shell: bash
+      run: |
+        set -euo pipefail
+        file="$RUNNER_TEMP/BCD-source.tar.xz"
+        curl --fail --location --retry 4 -o "$file" https://github.com/thebcd69/bcd-games/releases/download/v0.1.1000/BCD-source.tar.xz
+        echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
+        tar -xJf "$file" --strip-components 1 bcd-0.1.1000/dxmt
+        rm "$file"
+    - name: Build LLVM 15.0.7 for iOS (two-stage, per build/dxmt-ios/README.md)
+      continue-on-error: true
+      shell: bash
+      run: |
+        git clone --depth 1 --branch llvmorg-15.0.7 \
+          https://github.com/llvm/llvm-project.git toolchains/llvm-project
+        # README: Apple ld rejects --gc-sections; make the Darwin branch cover iOS
+        sed -i '' 's/MATCHES "Darwin"/MATCHES "Darwin|iOS"/' \
+          toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake
+        grep -n 'Darwin|iOS' toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake | head
+        # The same for -Wl,-z,defs on shared libraries (libLTO.dylib): Xcode 27's ld refuses "-z" (build 672, the M5 Max);
+        # older Xcode ignored it. Static libraries, the ones DXMT links, are not affected.
+        sed -i '' 's/CMAKE_SYSTEM_NAME MATCHES "Darwin|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/CMAKE_SYSTEM_NAME MATCHES "Darwin|iOS|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/' \
+          toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake
+        grep -n 'Darwin|iOS|FreeBSD' toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake | head
+
+        # stage 1: host llvm-tblgen only (use Xcode clang, not brew's newer one)
+        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-host-build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+          -DLLVM_TARGETS_TO_BUILD="" -DLLVM_INCLUDE_TESTS=Off \
+          -DLLVM_INCLUDE_EXAMPLES=Off -DLLVM_INCLUDE_BENCHMARKS=Off \
+          > "$GITHUB_WORKSPACE/llvm-host-cfg.log" 2>&1
+        cmake --build toolchains/llvm-host-build --target llvm-tblgen \
+          -j"$(sysctl -n hw.ncpu)" > "$GITHUB_WORKSPACE/llvm-host-build.log" 2>&1
+
+        # stage 2: iOS target libs, reusing host tblgen
+        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-ios-build -G Ninja \
+          -DCMAKE_SYSTEM_NAME=iOS \
+          -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+          -DLLVM_TABLEGEN="$GITHUB_WORKSPACE/toolchains/llvm-host-build/bin/llvm-tblgen" \
+          -DCMAKE_MACOSX_BUNDLE=OFF \
+          -DLLVM_BUILD_UTILS=Off -DLLVM_BUILD_TOOLS=Off \
+          -DLLVM_TARGETS_TO_BUILD="" \
+          -DLLVM_INCLUDE_TESTS=Off -DLLVM_INCLUDE_EXAMPLES=Off \
+          -DLLVM_INCLUDE_BENCHMARKS=Off -DLLVM_INCLUDE_UTILS=Off \
+          -DLLVM_ENABLE_TERMINFO=Off -DLLVM_ENABLE_LIBXML2=Off \
+          -DLLVM_ENABLE_ZSTD=Off -DLLVM_ENABLE_ZLIB=Off \
+          > "$GITHUB_WORKSPACE/llvm-ios-cfg.log" 2>&1
+        cmake --build toolchains/llvm-ios-build -j"$(sysctl -n hw.ncpu)" \
+          > "$GITHUB_WORKSPACE/llvm-ios-build.log" 2>&1
+    - name: Verify LLVM iOS build
+      shell: bash
+      run: |
+        set +e
+        shopt -s nullglob
+        LIBS=(toolchains/llvm-ios-build/lib/*.a)
+        N=${#LIBS[@]}
+        echo "llvm-ios-build static libs: $N"
+        echo "::notice::llvm-ios-build has $N static libs"
+        echo "-- toolchains tree --"
+        ls -la toolchains 2>&1 | head -20
+        ls -la toolchains/llvm-ios-build 2>&1 | head -20
+        if [ "$N" -lt 5 ]; then
+          for L in llvm-host-cfg llvm-host-build llvm-ios-cfg llvm-ios-build; do
+            if [ -f "$L.log" ]; then
+              T=$(tail -n 30 "$L.log" | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+              echo "::error::$L.log tail :: $T"
+            else
+              echo "::error::$L.log MISSING"
+            fi
+          done
+          exit 1
+        fi
+    - name: Ensure Metal compiler
+      shell: bash
+      run: |
+        xcodebuild -version
+        if xcrun -sdk macosx metal --version 2>&1 | head -3; then
+          echo "::notice::metal compiler already present"
+        else
+          echo "metal missing -- attempting download"
+          xcodebuild -downloadComponent MetalToolchain \
+            || echo "::warning::-downloadComponent unsupported on this Xcode"
+        fi
+    - name: Use public Metal atomics when the compiler needs them (Xcode 27)
+      run: |
+        python3 tools/patch-dxmt-metal-atomics.py --if-needed
+        python3 tests/host/check-dxmt-metal-atomics.py --require-metal
+    - name: Generate DXMT shader headers
+      shell: bash
+      run: |
+        SHADERS="$GITHUB_WORKSPACE/dxmt/src/airconv/shaders"
+        OUT="$GITHUB_WORKSPACE/build/dxmt-ios/shader-headers"
+        mkdir -p "$OUT"
+        cd "$OUT"
+        for s in air_msad air_samplepos air_tessellation; do
+          xcrun -sdk macosx metal -o "$s.air" -c "$SHADERS/$s.metal" \
+            -std=metal3.1 --target=air64-apple-macos14.0
+          # meson passes `xxd -n <basename>`; that flag is not in every xxd,
+          # so rename the symbols instead (air_msad_air -> air_msad).
+          xxd -i "$s.air" | sed "s/${s}_air/${s}/g" > "$s.h"
+        done
+        ls -la
+    - name: Locate Metal Shader Converter headers
+      shell: bash
+      run: |
+        INC="$GITHUB_WORKSPACE/madeira-d3d12/third_party/metal-shader-converter/include"
+        if ! bash -c 'source build/madeira-d3d12/deps.sh'; then
+          echo "::error::the vendored Metal Shader Converter does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
+          exit 1
+        fi
+        echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
+        V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
+        echo "::notice::Metal Shader Converter $V from the repository: headers vendored, iOS library tracked"
+    - name: Apply the release source patches
+      shell: bash
+      run: |
+        python3 tools/patch-dxmt-frame-limits.py
+        python3 tools/patch-dxmt-framegen.py
+        python3 tools/patch-dxmt-gpu-fault-info.py
+        python3 tools/patch-dxmt-b2t-aspect.py
+        python3 tools/patch-dxmt-dxil-tess.py
+        python3 tools/patch-dxmt-cb-short.py
+        python3 tools/patch-dxmt-idx-align.py
+        python3 tools/patch-dxmt-vfetch-bounds.py
+        python3 tools/patch-dxmt-vb-align.py
+        python3 tools/patch-dxmt-context-state-swap.py
+        python3 tools/patch-dxmt-copy-structure-count.py
+        python3 tools/patch-dxmt-buffer-rtv.py
+        python3 tools/patch-dxmt-srv-getdesc-mips.py
+        python3 tools/patch-dxmt-gsts-marshal.py
+        python3 tools/patch-dxmt-d3d9-custom-driver.py
+        python3 tools/patch-dxmt-layer-format.py
+        python3 tools/patch-dxmt-wsi-tiny-fullscreen.py
+        python3 tools/patch-dxmt-fullscreen-extent.py
+        python3 tools/patch-dxmt-d9-ib-range.py
+        python3 tools/patch-dxmt-d9-vb-range.py
+        python3 tools/patch-dxmt-d3d9-query-park.py
+        python3 tools/patch-dxmt-d9-texfmt-log.py
+        python3 tools/patch-dxmt-d9-query-stuck.py
+        python3 tools/patch-dxmt-d11-query-stuck.py
+        python3 tools/patch-dxmt-d11-query-park.py
+        python3 tools/patch-dxmt-d9-sm3-vs-interface.py
+        python3 tools/patch-dxmt-d9-lock-stats.py
+        python3 tools/patch-dxmt-tess-pso-failed.py
+        python3 tools/patch-dxmt-d11-graphics-pso-failed.py
+        python3 tools/patch-dxmt-update-subresource-staging.py
+        python3 tools/patch-dxmt-d11-swapchain-rotation.py
+        python3 tools/patch-dxmt-x64-swapchain-entry.py
+        python3 tools/patch-dxmt-texture-limit.py
+        python3 tools/patch-dxmt-internal-texture-limit.py
+        python3 tools/patch-dxmt-view-private-ref.py
+        python3 tools/patch-dxmt-lsfg.py
+        python3 tools/patch-dxmt-frames-made.py
+        python3 tools/patch-dxmt-d3d11-fault-info.py
+        python3 tools/patch-airconv-sm50-lean.py
+        python3 tools/patch-winemetal-layout.py
+        python3 tools/patch-winemetal-ios-shared-texture.py
+        python3 tools/patch-winemetal-ram-cap.py
+        python3 tools/patch-airconv-float-experiments.py
+        python3 tools/patch-airconv-ld-bounds.py
+        python3 tools/patch-airconv-uav-store-bounds.py
+        python3 tools/patch-winemetal-lum-probe.py
+        python3 tools/patch-winemetal-readback-census.py
+        python3 tools/patch-winemetal-probe-safe-read.py
+        python3 tools/patch-winemetal-sampler-reduction.py
+        python3 tools/patch-winemetal-pso-warm.py
+        python3 tools/patch-winemetal-sc-native.py
+        python3 tools/patch-winemetal-null-fragment.py
+        python3 tools/patch-winemetal-mtl-tex-fail.py
+        python3 tools/patch-winemetal-gpu-error-info.py
+        python3 tools/patch-winemetal-gpu-span.py
+        python3 tools/patch-airconv-gow-experiments.py
+        python3 tools/patch-airconv-gs-input-siv.py
+        python3 tools/patch-airconv-dec3n.py
+        python3 tools/patch-airconv-d9-psize-topology.py
+        python3 tools/patch-airconv-gs-instance-id.py
+        python3 tools/patch-winemetal-gpu-trace.py
+        python3 tools/patch-winemetal-gpu-stall.py
+        python3 tools/patch-winemetal-ctl-gpu-time-wow64.py
+        python3 tools/patch-winemetal-rp-lean.py
+        python3 tools/patch-winemetal-fps-cap.py
+        python3 tools/patch-winemetal-frame-ring.py
+        python3 tools/patch-winemetal-gl-present.py
+        python3 tools/patch-winemetal-rp-store.py
+        python3 tools/patch-winemetal-heap-untracked.py
+        python3 tools/patch-winemetal-cache-spi-weak.py
+        python3 tools/patch-winemetal-framegen-ios26.py
+        python3 tools/patch-winemetal-framegen-live.py
+        python3 tools/patch-winemetal-pause-inactive.py
+        python3 tools/patch-winemetal-present-fx.py
+        python3 tools/patch-winemetal-lsfg-pacing.py
+        python3 tools/patch-winemetal-vt-interp.py
+        python3 tools/patch-winemetal-frames-made.py
+    - name: Build dxmt-ios
+      shell: bash
+      run: |
+        set +e
+        bash build/dxmt-ios/build.sh
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+          for f in build/dxmt-ios/obj/*.err; do
+            [ -s "$f" ] || continue
+            grep -q "error:" "$f" || continue
+            echo "===== $f ====="
+            grep -m 10 -B2 -A6 "error:" "$f"
+          done
+        fi
+        exit "$rc"
+    - name: Combine DXMT + LLVM into libdxmt_combined.a
+      shell: bash
+      run: |
+        cd build/dxmt-ios
+        xcrun -sdk iphoneos libtool -static -o libdxmt_combined.a \
+          obj/*.o "$GITHUB_WORKSPACE"/toolchains/llvm-ios-build/lib/*.a
+        cp libdxmt_combined.a "$GITHUB_WORKSPACE/app/Madeira/"
+        echo "::notice::libdxmt_combined.a $(wc -c < libdxmt_combined.a | tr -d ' ') bytes"
+    - name: Collect dxmt-lib
+      shell: bash
+      run: |
+        tar -czf "$RUNNER_TEMP/dxmt-lib.tgz" app/Madeira/libdxmt_combined.a
+    - uses: actions/upload-artifact@v4
+      with:
+        name: dxmt-lib
+        path: ${{ runner.temp }}/dxmt-lib.tgz
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+    - name: Show compiler failures
+      if: failure()
+      shell: bash
+      run: |
+        for f in *.log; do
+          [ -f "$f" ] || continue
+          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
+        done
+        df -h .
+  pairing:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Check the iPad SDK
+      shell: bash
+      run: |
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-version
+    - name: Build libmadeira_rppairing.a (Built-in StikJIT pairing)
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v rustup >/dev/null || { echo "::error::rustup is not available on this runner"; exit 1; }
+        rustup target add aarch64-apple-ios
+        bash build/rppairing-ios/build.sh
+    - name: Collect pairing-lib
+      shell: bash
+      run: |
+        tar -czf "$RUNNER_TEMP/pairing-lib.tgz" app/Madeira/libmadeira_rppairing.a app/Madeira/legal/LICENSES-rppairing-crates.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pairing-lib
+        path: ${{ runner.temp }}/pairing-lib.tgz
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+    - name: Show compiler failures
+      if: failure()
+      shell: bash
+      run: |
+        for f in *.log; do
+          [ -f "$f" ] || continue
+          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
+        done
+        df -h .
+  archive:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Check the iPad SDK
+      shell: bash
+      run: |
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-version
+    - name: Unpack pinned dependencies from the official source release
+      shell: bash
+      run: |
+        set -euo pipefail
+        file="$RUNNER_TEMP/BCD-source.tar.xz"
+        curl --fail --location --retry 4 -o "$file" https://github.com/thebcd69/bcd-games/releases/download/v0.1.1000/BCD-source.tar.xz
+        echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
+        tar -xJf "$file" --strip-components 1 bcd-0.1.1000/FEX bcd-0.1.1000/dxmt bcd-0.1.1000/wine
+        rm "$file"
+    - name: Build number
+      id: bn
+      shell: bash
+      run: |
+        n=$(grep -v '^#' docs/local-build/BUILD-NUMBER | tr -d '[:space:]')
+        case "$n" in
+          ''|*[!0-9]*) echo "::error::docs/local-build/BUILD-NUMBER holds no build number"; exit 1 ;;
+        esac
+        echo "n=$n" >> "$GITHUB_OUTPUT"
+        echo "::notice::build $n (GitHub run #${{ github.run_number }})"
+    - name: Check the template migration
+      shell: bash
+      run: |
+        python3 tests/host/check-gpu-cards.py --require-swift
+    - uses: actions/download-artifact@v4
+      with:
+        name: wine-libs
+        path: ${{ runner.temp }}/inputs
+    - uses: actions/download-artifact@v4
+      with:
+        name: fex-libs
+        path: ${{ runner.temp }}/inputs
+    - uses: actions/download-artifact@v4
+      with:
+        name: dxmt-lib
+        path: ${{ runner.temp }}/inputs
+    - uses: actions/download-artifact@v4
+      with:
+        name: pairing-lib
+        path: ${{ runner.temp }}/inputs
+    - name: Restore native link inputs
+      shell: bash
+      run: |
+        for f in "$RUNNER_TEMP"/inputs/*.tgz; do tar -xzf "$f"; done
+    - name: Verify all linked archives exist
+      shell: bash
+      run: |
+        set +e
+        MISSING=""
+        for a in libgmp.a libgnutls.a libhogweed.a libnettle.a \
+                 libntdll_unix.a libwin32u_unix.a libwineserver.a \
+                 libdxmt_combined.a libmadeira_rppairing.a; do
+          [ -f "app/Madeira/$a" ] || MISSING="$MISSING app/Madeira/$a"
+        done
+        for a in FEXCore/Source/libFEXCore.a FEXCore/Source/libFEXCore_Base.a \
+                 FEXCore/Source/libJemallocLibs.a External/cephes/libcephes_128bit.a \
+                 External/fmt/libfmt.a External/SoftFloat-3e/libsoftfloat_3e.a \
+                 External/xxhash/cmake_unofficial/libxxhash.a; do
+          [ -f "FEX/build-ios/$a" ] || MISSING="$MISSING FEX/build-ios/$a"
+        done
+        if [ -n "$MISSING" ]; then
+          echo "::error::archives missing before archive step ::$MISSING"
+          exit 1
+        fi
+        echo "::notice::all 16 linked archives present"
+    - name: Restore unchanged runtime resources from BCD 0.1.1000
+      shell: bash
+      run: |
+        set -euo pipefail
+        ipa="$RUNNER_TEMP/official.ipa"
+        curl --fail --location --retry 4 -o "$ipa" https://github.com/thebcd69/bcd-games/releases/download/v0.1.1000/BCD.ipa
+        echo "bcb88793d8cd3468ee8773c2f03da8b0b2c03220ab843f709228552a828f83d3  $ipa" | shasum -a 256 -c -
+        ditto -x -k "$ipa" "$RUNNER_TEMP/official"
+        bundle="$RUNNER_TEMP/official/Payload/Madeira.app"
+        for name in aarch64-windows arm64ec-windows i386-windows gl vulkan d3d12 soundfont fonts-ja compat x86_64-vcruntime; do
+          ditto "$bundle/$name" "app/Madeira/$name"
+        done
+    - name: Stage licence copies
+      run: bash build/stage-licenses.sh
+    - name: Stamp version 0.1.${{ steps.bn.outputs.n }}
+      shell: bash
+      run: |
+        /usr/libexec/PlistBuddy \
+          -c "Set :CFBundleShortVersionString 0.1.${{ steps.bn.outputs.n }}" \
+          -c "Set :CFBundleVersion ${{ steps.bn.outputs.n }}" \
+          app/Madeira/Info.plist
+        echo "::notice::version 0.1.${{ steps.bn.outputs.n }} (build ${{ steps.bn.outputs.n }})"
+        # madeira-bcd: which commit and run this IPA is; the D3D12 shader
+        # cache identity (tools/build-madeira-d3d12-dll.sh) is only printed:
+        # a new one means every D3D12 game converts its shaders once again.
+        SCID=$(cat build/madeira-d3d12/out-pe/scid.txt 2>/dev/null || true)
+        P=app/Madeira/Info.plist
+        for kv in "MadeiraCommit:${GITHUB_SHA}" "MadeiraRepo:${GITHUB_REPOSITORY}" \
+                  "MadeiraBuilt:$(date -u +%Y-%m-%dT%H:%M:%SZ)"; do
+          k=${kv%%:*}; v=${kv#*:}
+          /usr/libexec/PlistBuddy -c "Delete :$k" "$P" > /dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :$k string $v" "$P"
+        done
+        echo "::notice::shader cache identity ${SCID:-none}"
+    - name: StikJIT interface for the runner's Swift
+      shell: bash
+      run: |
+        echo "::notice::$(xcrun swift --version 2>&1 | grep -m1 'Swift version')"
+        python3 tools/stikjit-interface-compat.py app/Frameworks/StikJIT.xcframework
+    - name: Archive (unsigned)
+      shell: bash
+      run: |
+        set +e
+        # madeira-bcd pool-reserve: BCD_POOL_BSS_MB=1152 in the environment (run.sh / local_ci.py pass
+        # it through) compiles JITAllocator.c's exec-time JIT pool reservation in. Unset or 0: the
+        # command is exactly the one before, and the build carries no reservation.
+        pool_bss=()
+        if [ -n "${BCD_POOL_BSS_MB:-}" ] && [ "${BCD_POOL_BSS_MB}" != "0" ]; then
+          pool_bss=("GCC_PREPROCESSOR_DEFINITIONS=\$(inherited) BCD_POOL_BSS_MB=${BCD_POOL_BSS_MB}")
+          echo "::notice::JIT pool reservation compiled in: BCD_POOL_BSS_MB=${BCD_POOL_BSS_MB} (pool-bss)"
+        fi
+        xcodebuild -project app/Madeira.xcodeproj \
+          -scheme Madeira -sdk iphoneos -configuration Debug \
+          CODE_SIGNING_ALLOWED=NO "${pool_bss[@]}" \
+          archive -archivePath build-out/Madeira.xcarchive \
+          > "$GITHUB_WORKSPACE/archive.log" 2>&1
+        rc=$?
+        # A failing xcodebuild buries the diagnostic under a multi-kilobyte
+        # swift-frontend invocation, so surface just the errors.
+        if [ "$rc" -ne 0 ]; then
+          echo "===== compiler errors ====="
+          grep -E "^[^ ].*: (error|fatal error):" "$GITHUB_WORKSPACE/archive.log" | head -30
+          # Linker diagnostics carry no "error:" prefix, so the undefined
+          # symbol list needs matching on its own terms.
+          echo "===== linker diagnostics ====="
+          grep -E "Undefined symbol|^ld: |symbol\(s\) not found|referenced from|duplicate symbol" \
+            "$GITHUB_WORKSPACE/archive.log" | head -40
+          echo "===== failing build commands ====="
+          sed -n '/The following build commands failed/,/failures)/p' \
+            "$GITHUB_WORKSPACE/archive.log" | cut -c1-200 | head -15
+        fi
+        exit "$rc"
+    - name: Verify the macdrv symbols DXMT resolves at runtime
+      shell: bash
+      run: |
+        set +e
+        BIN=$(find build-out/Madeira.xcarchive -type f -path "*/Madeira.app/Madeira" | head -1)
+        if [ -z "$BIN" ]; then
+          echo "::warning::app binary not found in the archive -- skipping export check"
+          exit 0
+        fi
+        echo "binary: $BIN"
+        xcrun dyld_info -exports "$BIN" > exports.txt 2>&1
+        # Show that the tool produced a listing at all. Reading "MISS" off an
+        # exports.txt that actually holds an error message would look exactly
+        # like a stripped symbol, and the whole point of this step is to tell
+        # those two apart.
+        echo "-- dyld_info output: $(wc -l < exports.txt | tr -d ' ') lines --"
+        head -5 exports.txt
+        # Did the setting reach the link at all? Two rounds were lost to
+        # flags that silently never arrived.
+        echo "-- did the linker see the export list? --"
+        grep -c "madeira-exports\|exported_symbol" archive.log 2>/dev/null \
+          | sed "s/^/  archive.log mentions it this many times: /"
+        echo "-- are the definitions even in the binary? (nm) --"
+        nm -gU "$BIN" 2>&1 | grep -i "macdrv\|win_data" | head -10 \
+          || echo "  (nm finds no macdrv symbol -- they are not in the binary at all)"
+        echo "-- every macdrv symbol in the export trie --"
+        grep -i "macdrv\|win_data" exports.txt | head -20
+        MISSING=""
+        for sym in macdrv_functions get_win_data release_win_data \
+                   macdrv_view_create_metal_view macdrv_view_get_metal_layer \
+                   macdrv_view_release_metal_view; do
+          if grep -qE "_$sym\$" exports.txt; then
+            echo "  OK   $sym"
+          else
+            echo "  MISS $sym"; MISSING="$MISSING $sym"
+          fi
+        done
+        if [ -n "$MISSING" ]; then
+          echo "::error::main binary does not export ::$MISSING -- DXMT's dlsym will fail and every D3D11 title renders black"
+          # Was a warning while the cause was unknown. Now that a build with
+          # all six renders, shipping one without them is a regression, and
+          # its only symptom is a black screen that says nothing -- three
+          # days were spent reaching that conclusion once.
+          exit 1
+        else
+          echo "::notice::all six macdrv symbols are exported"
+        fi
+    - name: Check the app for weak C imports newer than its oldest iOS
+      run: python3 tools/check-weak-libsystem.py build-out/Madeira.xcarchive/Products/Applications/Madeira.app
+    - name: Package and verify the unsigned update
+      shell: bash
+      run: |
+        set -euo pipefail
+        built=build-out/Madeira.xcarchive/Products/Applications/Madeira.app
+        base="$RUNNER_TEMP/official/Payload/Madeira.app"
+        exe=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$built/Info.plist")
+        test "$exe" = Madeira
+        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$built/Info.plist")" = "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$base/Info.plist")"
+        test "$(/usr/libexec/PlistBuddy -c 'Print MadeiraCommit' "$built/Info.plist")" = "$GITHUB_SHA"
+        grep -aFq 'removed stale virtual display registration' "$built/$exe"
+        for name in aarch64-windows arm64ec-windows i386-windows gl vulkan d3d12 soundfont fonts-ja compat x86_64-vcruntime; do
+          ditto "$base/$name" "$built/$name"
+        done
+        test -f "$built/i386-windows/wbemprox.dll"
+        test -f "$built/PlugIns/MadeiraJITHelper.appex/Info.plist"
+        mkdir -p "$RUNNER_TEMP/stage/Payload"
+        ditto "$built" "$RUNNER_TEMP/stage/Payload/Madeira.app"
+        mkdir -p "$GITHUB_WORKSPACE/output"
+        (cd "$RUNNER_TEMP/stage" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/output/BCD-template-display.ipa" Payload)
+        cd output
+        unzip -tq BCD-template-display.ipa
+        shasum -a 256 BCD-template-display.ipa > BCD-template-display.ipa.sha256
+        cat BCD-template-display.ipa.sha256
+    - uses: actions/upload-artifact@v4
+      with:
+        name: BCD-template-display-unsigned
+        path: output/
+        retention-days: 7
+        compression-level: 0
+        if-no-files-found: error
+    - name: Show compiler failures
+      if: failure()
+      shell: bash
+      run: |
+        for f in *.log; do
+          [ -f "$f" ] || continue
+          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
+        done
+        df -h .
+    needs:
+    - wine
+    - fex
+    - dxmt
+    - pairing

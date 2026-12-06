@@ -3030,10 +3030,11 @@ static const struct { UINT16 vendor, device; } ios_known_gpus[] =
  * other identity left its adapter behind: two display devices under Enum\PCI,
  * both pointing at Class\{display}\0000, and the stale one may sort first.
  * Remove the identity this launch does not report. */
-static void ios_forget_virtual_gpu( UINT16 vendor, UINT16 device )
+static void ios_forget_virtual_gpu( UINT16 vendor, UINT16 device, BOOL instance_only )
 {
     static const char *classes[] = { guid_devinterface_display_adapterA, guid_display_device_arrivalA };
     char dev[64], buffer[MAX_PATH];
+    const char *target = dev;
     WCHAR nameW[MAX_PATH];
     unsigned int i, removed = 0;
     HKEY hkey;
@@ -3041,7 +3042,12 @@ static void ios_forget_virtual_gpu( UINT16 vendor, UINT16 device )
     snprintf( dev, sizeof(dev), "VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00", vendor, device );
     if ((hkey = reg_open_ascii_key( enum_key, "PCI" )))
     {
-        if (reg_delete_tree( hkey, nameW, asciiz_to_unicode( nameW, dev ) - sizeof(WCHAR) )) removed++;
+        if (instance_only)
+        {
+            snprintf( buffer, sizeof(buffer), "%s\\%08X", dev, 0 );
+            target = buffer;
+        }
+        if (reg_delete_tree( hkey, nameW, asciiz_to_unicode( nameW, target ) - sizeof(WCHAR) )) removed++;
         NtClose( hkey );
     }
     for (i = 0; i < ARRAY_SIZE(classes); i++)
@@ -3053,8 +3059,19 @@ static void ios_forget_virtual_gpu( UINT16 vendor, UINT16 device )
         NtClose( hkey );
     }
     if (removed)
-        dprintf( 2, "[vgpu] removed the stale %04x:%04x adapter (%u keys) a launch with the other GPU identity left\n",
-                 vendor, device, removed );
+        dprintf( 2, "[vgpu] removed stale virtual display registration (%u keys)\n", removed );
+}
+
+/* wineboot on the Mac that creates prefix-template.tar.gz leaves its display
+ * device in system.reg. SetupAPI and WMI can enumerate it through the same
+ * class driver as the iOS adapter. Only its shipped instance belongs to the
+ * template. Other instances of this model may belong to a user. */
+static void ios_forget_template_display( const struct pci_id *active )
+{
+    const UINT16 vendor = 0x0000, device = 0x0000;
+
+    if (active->vendor != vendor || active->device != device)
+        ios_forget_virtual_gpu( vendor, device, TRUE );
 }
 
 /* This port never enumerates display devices (the service-process branch of
@@ -3090,7 +3107,7 @@ static void ios_register_virtual_gpu(void)
     /* madeira-bcd (2026-10-25, round 603): every identity this launch does not report, the picked cards' too. */
     for (i = 0; i < ARRAY_SIZE(ios_known_gpus); i++)
         if (ios_known_gpus[i].vendor != pci.vendor || ios_known_gpus[i].device != pci.device)
-            ios_forget_virtual_gpu( ios_known_gpus[i].vendor, ios_known_gpus[i].device );
+            ios_forget_virtual_gpu( ios_known_gpus[i].vendor, ios_known_gpus[i].device, FALSE );
     name = ios_virtual_gpu_name( pci.vendor, pci.device );
     RtlUTF8ToUnicodeN( gpu.name, sizeof(gpu.name) - sizeof(WCHAR), &len, name, strlen( name ) );
     gpu.refcount = 1;
@@ -3114,6 +3131,7 @@ static void ios_register_virtual_gpu(void)
         dprintf( 2, "[vgpu] could not write the virtual GPU to the registry\n" );
         return;
     }
+    ios_forget_template_display( &pci );
     if (kmt)
     {
         /* write_gpu_to_registry's DirectX\{guid} DriverVersion is "some

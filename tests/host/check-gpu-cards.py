@@ -32,6 +32,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -133,9 +134,25 @@ check('getenv( "MADEIRA_GPU_VENDOR" ), *d = getenv( "MADEIRA_GPU_DEVICE" )' in c
 check("kmt || ios_gpu_pick" in sysparams and "ULONGLONG memory = (ULONGLONG)4096 * 1024 * 1024;" in sysparams,
       "the registry keeps 4096 MB unless the D3DKMT adapter is on or a card was picked")
 check('(ios_gpu_pick_name() ? ios_gpu_pick_name() : "BCD Display")' in sysparams, "EnumDisplayDevices says \"BCD Display\" unless a card was picked")
-check("ios_forget_virtual_gpu( ios_known_gpus[i].vendor, ios_known_gpus[i].device )" in sysparams
+check("ios_forget_virtual_gpu( ios_known_gpus[i].vendor, ios_known_gpus[i].device, FALSE )" in sysparams
       and "!= pci.vendor || ios_known_gpus[i].device != pci.device" in sysparams,
       "every identity this launch does not report is removed from the saved prefix, never the one it reports")
+
+# The prefix was initialized on a different computer. Verify the migration is
+# still tied to the exact display instance in the shipped template.
+with tarfile.open(APP / "prefix-template.tar.gz") as archive:
+    member, = [m for m in archive if Path(m.name).name == "system.reg"]
+    registry = archive.extractfile(member).read().decode().upper().replace("\\\\", "\\")
+display_keys = re.findall(r"^\[SYSTEM\\CONTROLSET\d+\\ENUM\\PCI\\VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})"
+                          r"&SUBSYS_00000000&REV_00\\00000000\][^\n]*\n([^\[]*)", registry, re.M)
+templates = [(v.lower(), d.lower()) for v, d, values in display_keys
+             if '"CLASSGUID"="{4D36E968-E325-11CE-BFC1-08002BE10318}"' in values]
+migration = sysparams.split("static void ios_forget_template_display(", 1)[1].split("\n}", 1)[0]
+identity = re.findall(r"const UINT16 vendor = 0x([a-f0-9]+), device = 0x([a-f0-9]+);", migration)
+check(len(templates) == 1 and identity == templates, "only the display instance from the bundled Wine prefix is migrated")
+check("if (active->vendor != vendor || active->device != device)" in migration
+      and "ios_forget_virtual_gpu( vendor, device, TRUE )" in migration,
+      "the active adapter is preserved and only the template instance is removed")
 
 # ---- 5. the game page ------------------------------------------------------------------------------------
 check("Self.line(BCDGPUCards.key, \"Look like this GPU\", profile, BCDGPUCards.choices," in page, "the game page has the card row")

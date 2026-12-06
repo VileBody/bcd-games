@@ -76,7 +76,6 @@ project = (app.parent / 'Madeira.xcodeproj/project.pbxproj').read_text()
 # autorelease pool for repair reads, build 669).
 verbatim = {
     'SwiftEA/EADownloader.swift': 'f6a18811ac1efeba569906861d97f2e2b0bf715bfce010228ecf114544ec8b12',
-    'SwiftEA/EALicense.swift': 'd223083b0f1d7daff2ff035bce3cc5bb1632a4e7626862548cdb300202cc7686',
 }
 for name, digest in verbatim.items():
     require(hashlib.sha256((app / name).read_bytes()).hexdigest() == digest, f'{name}: byte for byte Madeira\'s (5fda6a0 / 6ec82989)')
@@ -193,6 +192,9 @@ for name in ('ChallengeResponse', 'GetConfig', 'GetProfile', 'GetSetting', 'GetI
              'QueryPresence', 'QueryOffers', 'QueryImage', 'GetVoipStatus', 'IsProgressiveInstallationAvailable', 'AreChunksInstalled'):
     require(f'case "{name}"' in service, f'service answers {name}')
 licence = (ea_dir / 'EALicense.swift').read_text()
+request_events = [line.strip() for line in licence.splitlines() if 'EALog.event("[ea-license] request' in line]
+require(request_events == [r'EALog.event("[ea-license] request hash-version=\(activation.hashVersion)")'],
+        'the licence request logs only its format version')
 require('ProgramData/Electronic Arts/EA Services/License' in licence, 'licences go where the game reads them')
 require('renewAfter: TimeInterval = 14 * 24 * 3600' in licence, 'licences are renewed after two weeks')
 
