@@ -1,0 +1,7 @@
+The 64-bit AAC Media Foundation transform in msauddecmft.dll and its versioned
+FFmpeg DLLs use the GNU Lesser General Public License version 2.1 or later.
+FFmpeg is dynamically linked and can be replaced. FFmpeg 7.1.5 source is at
+https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz and in build/ffmpeg/src in
+the BCD repository. The transform source and exact build script are at
+https://github.com/VileBody/bcd-games/tree/codex/mk11-aac/build/mk11-aac .
+The package includes the license in BCD-AAC-FFmpeg.txt.

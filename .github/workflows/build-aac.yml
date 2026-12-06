@@ -1,0 +1,75 @@
+name: Build BCD with the x64 AAC decoder
+on:
+  push:
+    branches: [codex/mk11-aac]
+    paths: ['build/mk11-aac/**', '.github/workflows/build-aac.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  codec:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            build/mk11-aac
+            build/ffmpeg/src
+          persist-credentials: false
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+      - run: bash build/mk11-aac/build.sh "$RUNNER_TEMP/codec"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bcd-aac-x64
+          path: ${{ runner.temp }}/codec
+  package:
+    needs: codec
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            build/mk11-aac
+            tools/ota-variants.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bcd-aac-x64
+          path: codec
+      - name: Package over the verified BCD binary from this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh api repos/VileBody/bcd-games/actions/artifacts/15990508891/zip > base.zip
+          echo '5a261d2e4654b03fbdcb482e1842032689a985e9ceb084992b4eaa2e15c416ee  base.zip' | shasum -a 256 -c -
+          unzip -q base.zip
+          ipa=$(find . -maxdepth 2 -name '*.ipa' -print -quit)
+          ditto -x -k "$ipa" base
+          app="$RUNNER_TEMP/base/Payload/Madeira.app"
+          codesign -d --entitlements :- "$app" > original.plist 2>/dev/null
+          for file in "$GITHUB_WORKSPACE"/codec/*.dll; do
+            name=$(basename "$file")
+            test ! -e "$app/arm64ec-windows/$name"
+            cp "$file" "$app/arm64ec-windows/$name"
+          done
+          cp "$GITHUB_WORKSPACE"/codec/FFmpeg-LGPL-2.1.txt "$app/licenses/BCD-AAC-FFmpeg.txt"
+          cp "$GITHUB_WORKSPACE"/build/mk11-aac/NOTICE "$app/licenses/BCD-AAC.txt"
+          /usr/libexec/PlistBuddy -c "Set :MadeiraCommit $GITHUB_SHA" "$app/Info.plist"
+          codesign --force --sign - --entitlements original.plist --generate-entitlement-der "$app"
+          codesign --verify --strict "$app"
+          codesign -d --entitlements :- "$app" > new.plist 2>/dev/null
+          python3 -c 'import plistlib; assert plistlib.load(open("original.plist","rb"))==plistlib.load(open("new.plist","rb"))'
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cd "$RUNNER_TEMP/base"
+          zip -q -r -y "$GITHUB_WORKSPACE/output/BCD-MK11-AAC.ipa" Payload
+          cd "$GITHUB_WORKSPACE/output"
+          unzip -tq BCD-MK11-AAC.ipa
+          shasum -a 256 BCD-MK11-AAC.ipa > BCD-MK11-AAC.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BCD-MK11-AAC
+          path: output/
+          compression-level: 0
