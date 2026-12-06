@@ -1,4 +1,5 @@
-The 64-bit AAC Media Foundation transform in msauddecmft.dll and its versioned
+The 64-bit AAC and H.264 Media Foundation transforms in msauddecmft.dll and
+msmpeg2vdec.dll and their versioned
 FFmpeg DLLs use the GNU Lesser General Public License version 2.1 or later.
 FFmpeg is dynamically linked and can be replaced. FFmpeg 7.1.5 source is at
 https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz and in build/ffmpeg/src in

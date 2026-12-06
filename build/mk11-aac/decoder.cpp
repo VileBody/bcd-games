@@ -25,21 +25,7 @@ static const GUID rawAac = {0xff, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x7
 static const GUID adts = {0x1600, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
 // The transform consumes exactly one raw AAC access unit or one ADTS frame per input sample.
 static bool supported(const GUID &g) { return g == MFAudioFormat_AAC || g == rawAac || g == adts; }
-static std::atomic<long> objects{0}, locks{0};
-#define RETURN_FAILED(x)                                                                                     \
-    do {                                                                                                     \
-        HRESULT hr_ = (x);                                                                                   \
-        if (FAILED(hr_))                                                                                     \
-            return hr_;                                                                                      \
-    } while (0)
-
-static HRESULT cloneType(IMFMediaType *src, ComPtr<IMFMediaType> &dst) {
-    ComPtr<IMFMediaType> copy;
-    RETURN_FAILED(MFCreateMediaType(&copy));
-    RETURN_FAILED(src->CopyAllItems(copy.Get()));
-    dst = copy;
-    return S_OK;
-}
+#include "mf-common.h"
 
 class Aac final : public IMFTransform {
     std::atomic<ULONG> refs{1};
@@ -522,54 +508,10 @@ class Aac final : public IMFTransform {
         return S_OK;
     }
 };
-class Factory final : public IClassFactory {
-  public:
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **p) override {
-        if (!p)
-            return E_POINTER;
-        *p = nullptr;
-        if (iid != IID_IClassFactory && iid != IID_IUnknown)
-            return E_NOINTERFACE;
-        *p = this;
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        ++locks;
-        return 2;
-    }
-    ULONG STDMETHODCALLTYPE Release() override {
-        --locks;
-        return 1;
-    }
-    HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown *outer, REFIID iid, void **p) override {
-        if (!p)
-            return E_POINTER;
-        *p = nullptr;
-        if (outer)
-            return CLASS_E_NOAGGREGATION;
-        auto obj = new (std::nothrow) Aac();
-        if (!obj)
-            return E_OUTOFMEMORY;
-        HRESULT hr = obj->QueryInterface(iid, p);
-        obj->Release();
-        return hr;
-    }
-    HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override {
-        if (lock)
-            ++locks;
-        else
-            --locks;
-        return S_OK;
-    }
-};
-static Factory factory;
+static Factory<Aac> factory;
 extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID c, REFIID i, void **p) {
     if (!p)
         return E_POINTER;
     *p = nullptr;
     return c == aacClass ? factory.QueryInterface(i, p) : CLASS_E_CLASSNOTAVAILABLE;
-}
-extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() {
-    return objects == 0 && locks == 0 ? S_OK : S_FALSE;
 }

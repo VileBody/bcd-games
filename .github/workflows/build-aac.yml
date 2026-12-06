@@ -1,8 +1,8 @@
-name: Build BCD with the x64 AAC decoder
+name: Build BCD with x64 AAC and H.264
 on:
   push:
     branches: [codex/mk11-aac]
-    paths: ['build/mk11-aac/**', '.github/workflows/build-aac.yml']
+    paths: ['build/mk11-aac/**', '.github/workflows/build-aac.yml', 'tests/media/h264/**', 'tests/media/aac/**']
 permissions:
   contents: read
   actions: read
@@ -16,11 +16,11 @@ jobs:
             build/mk11-aac
             build/ffmpeg/src
           persist-credentials: false
-      - run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends g++-mingw-w64-x86-64-posix nasm
       - run: bash build/mk11-aac/build.sh "$RUNNER_TEMP/codec"
       - uses: actions/upload-artifact@v4
         with:
-          name: bcd-aac-x64
+          name: bcd-media-x64
           path: ${{ runner.temp }}/codec
   verify:
     needs: codec
@@ -28,12 +28,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: tests/media/aac
+          sparse-checkout: tests/media
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: bcd-aac-x64
+          name: bcd-media-x64
           path: tests/media/aac
+      - name: Stage shared codecs for the video probe
+        shell: pwsh
+        run: Copy-Item tests/media/aac/*.dll tests/media/h264/
       - name: Compile x64 probe with the Windows SDK
         working-directory: tests/media/aac
         shell: cmd
@@ -44,6 +47,19 @@ jobs:
         working-directory: tests/media/aac
         run: |
           .\AacProbe.exe --packaged
+          $status = $LASTEXITCODE
+          Get-Content result.txt
+          exit $status
+      - name: Compile x64 H.264 probe with the Windows SDK
+        working-directory: tests/media/h264
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          cl /nologo /EHsc /O2 /MT probe.cpp /Fe:H264Probe.exe ole32.lib mfplat.lib mfuuid.lib
+      - name: Verify twelve decoded NV12 frames from the packaged DLL
+        working-directory: tests/media/h264
+        run: |
+          .\H264Probe.exe --packaged
           $status = $LASTEXITCODE
           Get-Content result.txt
           exit $status
@@ -60,7 +76,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: bcd-aac-x64
+          name: bcd-media-x64
           path: codec
       - name: Package over the verified BCD binary from this fork
         env:
@@ -89,12 +105,12 @@ jobs:
           python3 -c 'import plistlib; assert plistlib.load(open("original.plist","rb"))==plistlib.load(open("new.plist","rb"))'
           mkdir -p "$GITHUB_WORKSPACE/output"
           cd "$RUNNER_TEMP/base"
-          zip -q -r -y "$GITHUB_WORKSPACE/output/BCD-MK11-AAC.ipa" Payload
+          zip -q -r -y "$GITHUB_WORKSPACE/output/BCD-MK11-AAC-H264.ipa" Payload
           cd "$GITHUB_WORKSPACE/output"
-          unzip -tq BCD-MK11-AAC.ipa
-          shasum -a 256 BCD-MK11-AAC.ipa > BCD-MK11-AAC.sha256
+          unzip -tq BCD-MK11-AAC-H264.ipa
+          shasum -a 256 BCD-MK11-AAC-H264.ipa > BCD-MK11-AAC-H264.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: BCD-MK11-AAC
+          name: BCD-MK11-AAC-H264
           path: output/
           compression-level: 0

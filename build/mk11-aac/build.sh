@@ -16,9 +16,9 @@ cp "$work/static-thread/libwinpthread.a" "$work/static-thread/libpthread.a"
 ./configure --prefix="$work/install" --target-os=mingw32 --arch=x86_64 \
     --cross-prefix=x86_64-w64-mingw32- --enable-cross-compile --disable-autodetect \
     --disable-everything --disable-programs --disable-doc --disable-network --disable-debug \
-    --disable-avformat --disable-avfilter --disable-avdevice --disable-swscale --disable-postproc \
-    --disable-asm --disable-w32threads --disable-pthreads --disable-gpl --disable-nonfree \
-    --extra-ldflags="-L$work/static-thread -static-libgcc" --enable-swresample --enable-decoder=aac --enable-shared --disable-static --build-suffix=-bcdaac
+    --disable-avformat --disable-avfilter --disable-avdevice --enable-swscale --disable-postproc \
+    --enable-w32threads --disable-pthreads --disable-gpl --disable-nonfree \
+    --extra-ldflags="-L$work/static-thread -static-libgcc" --enable-swresample --enable-decoder=aac,h264 --enable-shared --disable-static --build-suffix=-bcdaac
 make -j"$(nproc)" >/dev/null
 make install >/dev/null
 mkdir -p "$out"
@@ -28,6 +28,10 @@ x86_64-w64-mingw32-g++-posix -std=c++17 -Os -shared -static -s \
     -I"$work/install/include" "$root/build/mk11-aac/decoder.cpp" \
     "$work"/install/lib/lib{avcodec,avutil,swresample}-bcdaac.dll.a \
     -lmfplat -lmfuuid -lole32 -luuid -Wl,--no-insert-timestamp -o "$out/msauddecmft.dll"
+x86_64-w64-mingw32-g++-posix -std=c++17 -O2 -shared -static -s \
+    -I"$work/install/include" "$root/build/mk11-aac/h264.cpp" \
+    "$work"/install/lib/lib{avcodec,avutil,swscale}-bcdaac.dll.a \
+    -lmfplat -lmfuuid -lole32 -luuid -Wl,--no-insert-timestamp -o "$out/msmpeg2vdec.dll"
 for dll in "$out"/*.dll; do
     imports=$(x86_64-w64-mingw32-objdump -p "$dll" | awk '/DLL Name:/ {print tolower($3)}')
     for dep in $imports; do
