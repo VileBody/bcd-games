@@ -21,8 +21,8 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        base=fa76a131f5e9dc9228a7c955326fe833017daf4f
-        run_id=47646994725
+        base=fc77e294477580f6ec499476efada76d3e46c957
+        run_id=47649378390
         echo "hit=false" >> "$GITHUB_OUTPUT"
         # This applies only to the workflow-only correction immediately after this build.
         parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
@@ -386,8 +386,8 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        base=fa76a131f5e9dc9228a7c955326fe833017daf4f
-        run_id=47646994725
+        base=fc77e294477580f6ec499476efada76d3e46c957
+        run_id=47649378390
         echo "hit=false" >> "$GITHUB_OUTPUT"
         # This applies only to the workflow-only correction immediately after this build.
         parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
@@ -549,11 +549,46 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
+    - name: Reuse the verified native component from the first build when available
+      shell: bash
+      run: |
+        set -euo pipefail
+        base=fc77e294477580f6ec499476efada76d3e46c957
+        run_id=47649378390
+        echo "hit=false" >> "$GITHUB_OUTPUT"
+        # This applies only to the workflow-only correction immediately after this build.
+        parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
+        [ "$parent" = "$base" ] || exit 0
+        files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
+        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
+        for attempt in $(seq 1 90); do
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="dxmt") | (.conclusion // .status)')
+          case "$status" in
+            success) break ;;
+            in_progress|queued) sleep 30 ;;
+            *) exit 0 ;;
+          esac
+        done
+        [ "$status" = success ] || exit 0
+        meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" --jq '.artifacts[] | select(.name=="dxmt-lib" and (.expired|not)) | [.id,.digest] | @tsv')
+        [ -n "$meta" ] || exit 0
+        read -r id digest <<< "$meta"
+        file="$RUNNER_TEMP/dxmt-lib.zip"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$file"
+        echo "${digest#sha256:}  $file" | shasum -a 256 -c -
+        unzip -p "$file" dxmt-lib.tgz > "$RUNNER_TEMP/dxmt-lib.tgz"
+        tar -tzf "$RUNNER_TEMP/dxmt-lib.tgz" > /dev/null
+        echo "hit=true" >> "$GITHUB_OUTPUT"
+      id: reuse
+      env:
+        GH_TOKEN: ${{ github.token }}
     - name: Check the iPad SDK
       shell: bash
       run: |
         xcodebuild -version
         xcrun --sdk iphoneos --show-sdk-version
+      if: steps.reuse.outputs.hit != 'true'
     - name: Unpack pinned dependencies from the official source release
       shell: bash
       run: |
@@ -563,6 +598,7 @@ jobs:
         echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
         tar -xJf "$file" --strip-components 1 bcd-0.1.1000/dxmt bcd-0.1.1000/wine
         rm "$file"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Fetch and verify the release Metal Shader Converter
       shell: bash
       run: |
@@ -570,6 +606,7 @@ jobs:
         lib=app/Madeira/d3d12/libmetalirconverter.dylib
         curl --fail --location --retry 4 -o "$lib" https://raw.githubusercontent.com/willfaust/Madeira/8a8cabebe5fdf159af0a4c69fcff85b3b1fc4e05/app/Madeira/d3d12/libmetalirconverter.dylib
         echo "073f903be98e973ff38f4d79f2c48d61ef938754a77b1caedda79c9f05a068c2  $lib" | shasum -a 256 -c -
+      if: steps.reuse.outputs.hit != 'true'
     - name: Locate Metal Shader Converter headers
       shell: bash
       run: |
@@ -581,6 +618,7 @@ jobs:
         echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
         V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
         echo "::notice::Metal Shader Converter $V from the repository: headers vendored, iOS library tracked"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Ensure Metal compiler
       shell: bash
       run: |
@@ -592,10 +630,12 @@ jobs:
           xcodebuild -downloadComponent MetalToolchain \
             || echo "::warning::-downloadComponent unsupported on this Xcode"
         fi
+      if: steps.reuse.outputs.hit != 'true'
     - name: Use public Metal atomics when the compiler needs them (Xcode 27)
       run: |
         python3 tools/patch-dxmt-metal-atomics.py --if-needed
         python3 tests/host/check-dxmt-metal-atomics.py --require-metal
+      if: steps.reuse.outputs.hit != 'true'
     - name: Generate DXMT shader headers
       shell: bash
       run: |
@@ -611,6 +651,7 @@ jobs:
           xxd -i "$s.air" | sed "s/${s}_air/${s}/g" > "$s.h"
         done
         ls -la
+      if: steps.reuse.outputs.hit != 'true'
     - name: Apply the release source patches
       shell: bash
       run: |
@@ -691,11 +732,13 @@ jobs:
         python3 tools/patch-winemetal-lsfg-pacing.py
         python3 tools/patch-winemetal-vt-interp.py
         python3 tools/patch-winemetal-frames-made.py
+      if: steps.reuse.outputs.hit != 'true'
     - name: Identify the Xcode toolchain
       shell: bash
       run: |
         echo "build=$(xcodebuild -version | tail -1 | awk '{print $NF}')" >> "$GITHUB_OUTPUT"
       id: xcode
+      if: steps.reuse.outputs.hit != 'true'
     - uses: actions/cache/restore@v4
       id: llvm_cache
       with:
@@ -704,6 +747,7 @@ jobs:
           toolchains/llvm-ios-build/include
           toolchains/llvm-ios-build/lib/*.a
         key: bcd-1000-llvm-15-ios-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build LLVM 15.0.7 for iOS (two-stage, per build/dxmt-ios/README.md)
       continue-on-error: true
       shell: bash
@@ -749,7 +793,7 @@ jobs:
           > "$GITHUB_WORKSPACE/llvm-ios-cfg.log" 2>&1
         cmake --build toolchains/llvm-ios-build -j"$(sysctl -n hw.ncpu)" \
           > "$GITHUB_WORKSPACE/llvm-ios-build.log" 2>&1
-      if: steps.llvm_cache.outputs.cache-hit != 'true'
+      if: steps.reuse.outputs.hit != 'true' && (steps.llvm_cache.outputs.cache-hit != 'true')
     - name: Verify LLVM iOS build
       shell: bash
       run: |
@@ -773,8 +817,9 @@ jobs:
           done
           exit 1
         fi
+      if: steps.reuse.outputs.hit != 'true'
     - uses: actions/cache/save@v4
-      if: steps.llvm_cache.outputs.cache-hit != 'true'
+      if: steps.reuse.outputs.hit != 'true' && (steps.llvm_cache.outputs.cache-hit != 'true')
       with:
         path: |-
           toolchains/llvm-project/llvm/include
@@ -796,6 +841,7 @@ jobs:
           done
         fi
         exit "$rc"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Combine DXMT + LLVM into libdxmt_combined.a
       shell: bash
       run: |
@@ -804,10 +850,12 @@ jobs:
           obj/*.o "$GITHUB_WORKSPACE"/toolchains/llvm-ios-build/lib/*.a
         cp libdxmt_combined.a "$GITHUB_WORKSPACE/app/Madeira/"
         echo "::notice::libdxmt_combined.a $(wc -c < libdxmt_combined.a | tr -d ' ') bytes"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Collect dxmt-lib
       shell: bash
       run: |
         tar -czf "$RUNNER_TEMP/dxmt-lib.tgz" app/Madeira/libdxmt_combined.a
+      if: steps.reuse.outputs.hit != 'true'
     - uses: actions/upload-artifact@v4
       with:
         name: dxmt-lib
@@ -835,8 +883,8 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        base=fa76a131f5e9dc9228a7c955326fe833017daf4f
-        run_id=47646994725
+        base=fc77e294477580f6ec499476efada76d3e46c957
+        run_id=47649378390
         echo "hit=false" >> "$GITHUB_OUTPUT"
         # This applies only to the workflow-only correction immediately after this build.
         parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
@@ -1108,16 +1156,25 @@ jobs:
         test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$built/Info.plist")" = "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$base/Info.plist")"
         test "$(/usr/libexec/PlistBuddy -c 'Print MadeiraCommit' "$built/Info.plist")" = "$GITHUB_SHA"
         grep -aFq 'removed stale virtual display registration' "$built/$exe"
-        for name in aarch64-windows arm64ec-windows i386-windows gl vulkan d3d12 soundfont fonts-ja compat x86_64-vcruntime; do
+        for name in aarch64-windows arm64ec-windows i386-windows gl vulkan d3d12 soundfont fonts-ja compat x86_64-vcruntime legal licenses; do
+          # Only the disposable archive is being staged. Use the complete release data for each unmodified runtime.
+          rm -rf "$built/$name"
           ditto "$base/$name" "$built/$name"
         done
         test -f "$built/i386-windows/wbemprox.dll"
-        test -f "$built/PlugIns/MadeiraJITHelper.appex/Info.plist"
-        mkdir -p "$RUNNER_TEMP/stage/Payload"
-        ditto "$built" "$RUNNER_TEMP/stage/Payload/Madeira.app"
-        mkdir -p "$GITHUB_WORKSPACE/output"
-        (cd "$RUNNER_TEMP/stage" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/output/BCD-template-display.ipa" Payload)
-        cd output
+        for ext in MadeiraJITHelper MadeiraMemoryHost; do test -f "$built/PlugIns/$ext.appex/Info.plist"; done
+        out="$GITHUB_WORKSPACE/output"
+        mkdir -p "$out"
+        python3 tools/ota-variants.py package "$built" "$RUNNER_TEMP/package" 1000
+        mv "$RUNNER_TEMP/package/Madeira-0.1.1000-unsigned.ipa" "$out/BCD-template-display.ipa"
+        staged="$RUNNER_TEMP/package/ipa-variants/Madeira/Payload/Madeira.app"
+        codesign --verify --strict "$staged"
+        for part in . PlugIns/MadeiraJITHelper.appex PlugIns/MadeiraMemoryHost.appex; do
+          codesign -d --entitlements :- "$staged/$part" > "$RUNNER_TEMP/new.plist" 2>/dev/null
+          codesign -d --entitlements :- "$base/$part" > "$RUNNER_TEMP/original.plist" 2>/dev/null
+          python3 -c 'import plistlib,sys; from pathlib import Path; a,b=[plistlib.loads(Path(p).read_bytes()) for p in sys.argv[1:]]; assert a==b, "release entitlements differ"' "$RUNNER_TEMP/new.plist" "$RUNNER_TEMP/original.plist"
+        done
+        cd "$out"
         unzip -tq BCD-template-display.ipa
         shasum -a 256 BCD-template-display.ipa > BCD-template-display.ipa.sha256
         cat BCD-template-display.ipa.sha256
