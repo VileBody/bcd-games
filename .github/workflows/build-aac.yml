@@ -22,8 +22,33 @@ jobs:
         with:
           name: bcd-aac-x64
           path: ${{ runner.temp }}/codec
-  package:
+  verify:
     needs: codec
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/media/aac
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bcd-aac-x64
+          path: tests/media/aac
+      - name: Compile x64 probe with the Windows SDK
+        working-directory: tests/media/aac
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          cl /nologo /EHsc /O2 /MT probe.cpp /Fe:AacProbe.exe ole32.lib mfplat.lib mfuuid.lib
+      - name: Verify decoded PCM from the packaged DLL
+        working-directory: tests/media/aac
+        run: |
+          .\AacProbe.exe --packaged
+          $status = $LASTEXITCODE
+          Get-Content result.txt
+          exit $status
+  package:
+    needs: [codec, verify]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

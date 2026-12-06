@@ -51,9 +51,20 @@ static void receive(IMFTransform *m, Output &out) {
     }
     check(E_FAIL,"output loop limit");
 }
-static void run(const std::wstring &dir) {
+static void run(const std::wstring &dir, bool packagedDecoder) {
     ComPtr<IMFTransform> m;
-    check(CoCreateInstance(decoder,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&m)),"CoCreateInstance AAC");
+    if (packagedDecoder) {
+        HMODULE dll=LoadLibraryW((dir+L"msauddecmft.dll").c_str());
+        if (!dll) check(HRESULT_FROM_WIN32(GetLastError()),"load packaged decoder");
+        using FactoryFn=HRESULT(WINAPI *)(REFCLSID,REFIID,void **);
+        auto factoryFn=reinterpret_cast<FactoryFn>(GetProcAddress(dll,"DllGetClassObject"));
+        if (!factoryFn) check(E_FAIL,"DllGetClassObject export");
+        ComPtr<IClassFactory> factory;
+        check(factoryFn(decoder,IID_PPV_ARGS(&factory)),"AAC factory");
+        check(factory->CreateInstance(nullptr,IID_PPV_ARGS(&m)),"AAC instance");
+    } else {
+        check(CoCreateInstance(decoder,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&m)),"CoCreateInstance AAC");
+    }
     fprintf(report,"AAC object created\n");
     FILE *f=_wfopen((dir+L"tone.aac").c_str(),L"rb"); if(!f) check(E_FAIL,"open tone.aac");
     std::vector<BYTE> bytes(4096);
@@ -104,7 +115,7 @@ static void run(const std::wstring &dir) {
     if(output.frames<10000 || output.frames>16384 || tonePower<0.6) check(E_FAIL,"997 Hz reference tone");
     fprintf(report,"PASS decoded 997 Hz AAC-LC to stereo PCM\n");
 }
-int main() {
+int main(int argc, char **argv) {
     wchar_t path[MAX_PATH]; DWORD n=GetModuleFileNameW(nullptr,path,MAX_PATH);
     if(!n || n>=MAX_PATH) return 2;
     std::wstring dir(path); dir.resize(dir.find_last_of(L"\\/")+1);
@@ -113,7 +124,7 @@ int main() {
     int status=0;
     try {
         check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"CoInitializeEx"); check(MFStartup(MF_VERSION),"MFStartup");
-        run(dir); MFShutdown(); CoUninitialize();
+        run(dir,argc==2 && !strcmp(argv[1],"--packaged")); MFShutdown(); CoUninitialize();
     } catch (HRESULT) { status=1; }
     fclose(report); return status;
 }
