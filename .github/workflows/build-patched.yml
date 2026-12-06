@@ -6,6 +6,7 @@ name: Build the BCD 0.1.1000 display fix
   workflow_dispatch: {}
 permissions:
   contents: read
+  actions: read
 env:
   HOMEBREW_NO_AUTO_UPDATE: '1'
 jobs:
@@ -16,11 +17,46 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
+    - name: Reuse the verified native component from the first build when available
+      shell: bash
+      run: |
+        set -euo pipefail
+        base=fa76a131f5e9dc9228a7c955326fe833017daf4f
+        run_id=47646994725
+        echo "hit=false" >> "$GITHUB_OUTPUT"
+        # This applies only to the workflow-only correction immediately after this build.
+        parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
+        [ "$parent" = "$base" ] || exit 0
+        files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
+        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
+        for attempt in $(seq 1 90); do
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="wine") | (.conclusion // .status)')
+          case "$status" in
+            success) break ;;
+            in_progress|queued) sleep 30 ;;
+            *) exit 0 ;;
+          esac
+        done
+        [ "$status" = success ] || exit 0
+        meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" --jq '.artifacts[] | select(.name=="wine-libs" and (.expired|not)) | [.id,.digest] | @tsv')
+        [ -n "$meta" ] || exit 0
+        read -r id digest <<< "$meta"
+        file="$RUNNER_TEMP/wine-libs.zip"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$file"
+        echo "${digest#sha256:}  $file" | shasum -a 256 -c -
+        unzip -p "$file" wine-libs.tgz > "$RUNNER_TEMP/wine-libs.tgz"
+        tar -tzf "$RUNNER_TEMP/wine-libs.tgz" > /dev/null
+        echo "hit=true" >> "$GITHUB_OUTPUT"
+      id: reuse
+      env:
+        GH_TOKEN: ${{ github.token }}
     - name: Check the iPad SDK
       shell: bash
       run: |
         xcodebuild -version
         xcrun --sdk iphoneos --show-sdk-version
+      if: steps.reuse.outputs.hit != 'true'
     - name: Unpack pinned dependencies from the official source release
       shell: bash
       run: |
@@ -30,15 +66,18 @@ jobs:
         echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
         tar -xJf "$file" --strip-components 1 bcd-0.1.1000/wine
         rm "$file"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Install newer bison (macOS ships an ancient 2.3)
       run: |
         brew install bison
         echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Install llvm (need lld/llvm-dlltool for aarch64-windows PE cross target)
       run: |
         brew install llvm lld
         echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
         echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Work around wine's uncommitted arm64ec_x64_export_iat.c
       shell: bash
       run: |
@@ -88,6 +127,7 @@ jobs:
             print("::error::makedep.c external-lib anchor not found -- wine moved, review this step")
             sys.exit(1)
         PYEOF
+      if: steps.reuse.outputs.hit != 'true'
     - name: 'Build native wine (for host-side tools: widl/wrc/wmc)'
       run: |
         cd wine
@@ -103,6 +143,7 @@ jobs:
         N=$(sysctl -n hw.ncpu)
         { make -j"$N" __tools__ && make -j"$N" include; } > "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 \
           || make -k -j"$N" >> "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 || true
+      if: steps.reuse.outputs.hit != 'true'
     - name: Configure wine (build-macos, cross)
       run: |
         cd wine
@@ -121,6 +162,7 @@ jobs:
           --without-capi --without-cups --without-krb5 --without-ldap \
           --without-netapi --without-sdl --without-udev --without-unwind \
           > "$GITHUB_WORKSPACE/wine-configure.log" 2>&1 || true
+      if: steps.reuse.outputs.hit != 'true'
     - name: Generate cross-tree headers and patch config.h for iOS SDK
       shell: bash
       run: |
@@ -172,12 +214,16 @@ jobs:
           T=$(tail -n 20 "$GITHUB_WORKSPACE/make-include.log" 2>/dev/null | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
           echo "::error::make include tail :: $T"
         fi
+      if: steps.reuse.outputs.hit != 'true'
     - name: Clone freetype 2.13.3
       run: git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git research/freetype
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build freetype-ios
       run: bash build/freetype-ios/build.sh
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build GnuTLS stack for iOS
       run: bash build/gnutls-ios/build.sh
+      if: steps.reuse.outputs.hit != 'true'
     - name: Verify GnuTLS iOS headers and libs
       shell: bash
       run: |
@@ -190,10 +236,12 @@ jobs:
           echo "::error::gnutls headers missing -- bcrypt/secur32 unixlibs will not link"
           exit 1
         fi
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build FFmpeg
       shell: bash
       run: |
         bash build/ffmpeg/build.sh
+      if: steps.reuse.outputs.hit != 'true'
     - name: Apply the release source patches
       shell: bash
       run: |
@@ -247,9 +295,11 @@ jobs:
         python3 tools/patch-wine-avail-phys.py wine/dlls/ntdll/unix/system.c
         python3 tools/patch-wine-iokit-string.py wine/dlls/ntdll/unix/system.c
         python3 tools/patch-wine-vulkan-wow64.py
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build ntdll-unix
       continue-on-error: true
       run: bash build/ntdll-unix/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/ntdll.log"; exit ${PIPESTATUS[0]}
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build base libwineserver.a from wine/server sources
       shell: bash
       run: |
@@ -287,9 +337,11 @@ jobs:
           MSG=$(grep -m3 -A3 "error:" "$f" | head -c 1200 | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
           echo "::error::base compile error in $f :: $MSG"
         done
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build wineserver
       continue-on-error: true
       run: bash build/wineserver/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/wineserver.log"; exit ${PIPESTATUS[0]}
+      if: steps.reuse.outputs.hit != 'true'
     - name: Apply the release source patches
       shell: bash
       run: |
@@ -297,13 +349,16 @@ jobs:
         python3 tools/patch-wine-vulkan-frame-ring.py
         python3 tools/patch-wine-vulkan-fps-cap.py
         python3 tools/patch-wine-enumfonts-facename.py wine
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build win32u-unix
       continue-on-error: true
       run: bash build/win32u-unix/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/win32u.log"; exit ${PIPESTATUS[0]}
+      if: steps.reuse.outputs.hit != 'true'
     - name: Collect wine-libs
       shell: bash
       run: |
         tar -czf "$RUNNER_TEMP/wine-libs.tgz" app/Madeira/lib{win32u_unix,ntdll_unix,wineserver,gmp,gnutls,hogweed,nettle,avformat,avcodec,avutil,swresample}.a
+      if: steps.reuse.outputs.hit != 'true'
     - uses: actions/upload-artifact@v4
       with:
         name: wine-libs
@@ -327,11 +382,46 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
+    - name: Reuse the verified native component from the first build when available
+      shell: bash
+      run: |
+        set -euo pipefail
+        base=fa76a131f5e9dc9228a7c955326fe833017daf4f
+        run_id=47646994725
+        echo "hit=false" >> "$GITHUB_OUTPUT"
+        # This applies only to the workflow-only correction immediately after this build.
+        parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
+        [ "$parent" = "$base" ] || exit 0
+        files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
+        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
+        for attempt in $(seq 1 90); do
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="fex") | (.conclusion // .status)')
+          case "$status" in
+            success) break ;;
+            in_progress|queued) sleep 30 ;;
+            *) exit 0 ;;
+          esac
+        done
+        [ "$status" = success ] || exit 0
+        meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" --jq '.artifacts[] | select(.name=="fex-libs" and (.expired|not)) | [.id,.digest] | @tsv')
+        [ -n "$meta" ] || exit 0
+        read -r id digest <<< "$meta"
+        file="$RUNNER_TEMP/fex-libs.zip"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$file"
+        echo "${digest#sha256:}  $file" | shasum -a 256 -c -
+        unzip -p "$file" fex-libs.tgz > "$RUNNER_TEMP/fex-libs.tgz"
+        tar -tzf "$RUNNER_TEMP/fex-libs.tgz" > /dev/null
+        echo "hit=true" >> "$GITHUB_OUTPUT"
+      id: reuse
+      env:
+        GH_TOKEN: ${{ github.token }}
     - name: Check the iPad SDK
       shell: bash
       run: |
         xcodebuild -version
         xcrun --sdk iphoneos --show-sdk-version
+      if: steps.reuse.outputs.hit != 'true'
     - name: Unpack pinned dependencies from the official source release
       shell: bash
       run: |
@@ -341,6 +431,7 @@ jobs:
         echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
         tar -xJf "$file" --strip-components 1 bcd-0.1.1000/FEX
         rm "$file"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Patch FEX IOS_RPM_GUARD for the system-allocator branch
       shell: bash
       run: |
@@ -363,8 +454,10 @@ jobs:
             print("::error::AllocatorHooks.cpp anchor moved -- review this step")
             sys.exit(1)
         PYEOF
+      if: steps.reuse.outputs.hit != 'true'
     - name: Guard FEX diagnostic probes for the iOS static-lib target
       run: python3 tools/patch-fex-ios-probes.py
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build FEX for iOS
       continue-on-error: true
       shell: bash
@@ -394,6 +487,7 @@ jobs:
           --target FEXCore FEXCore_Base JemallocLibs \
                    cephes_128bit softfloat_3e fmt xxhash \
           -- -k 0 > "$GITHUB_WORKSPACE/fex-build.log" 2>&1
+      if: steps.reuse.outputs.hit != 'true'
     - name: Verify FEX iOS archives
       continue-on-error: true
       shell: bash
@@ -425,11 +519,13 @@ jobs:
           exit 1
         fi
         echo "::notice::all 7 FEX archives present"
+      if: steps.reuse.outputs.hit != 'true'
     - name: Collect fex-libs
       shell: bash
       run: |
         find FEX/build-ios -type f \( -name '*.a' -o -name '*.inc' -o -name '*.inl' -o -name '*.h' -o -name '*.hpp' \) > "$RUNNER_TEMP/fex-inputs"
         tar -czf "$RUNNER_TEMP/fex-libs.tgz" -T "$RUNNER_TEMP/fex-inputs"
+      if: steps.reuse.outputs.hit != 'true'
     - uses: actions/upload-artifact@v4
       with:
         name: fex-libs
@@ -465,76 +561,26 @@ jobs:
         file="$RUNNER_TEMP/BCD-source.tar.xz"
         curl --fail --location --retry 4 -o "$file" https://github.com/thebcd69/bcd-games/releases/download/v0.1.1000/BCD-source.tar.xz
         echo "4972bc450a885f706848d92491c094c2034f932f6e0f585ea8d29c8f2e41430f  $file" | shasum -a 256 -c -
-        tar -xJf "$file" --strip-components 1 bcd-0.1.1000/dxmt
+        tar -xJf "$file" --strip-components 1 bcd-0.1.1000/dxmt bcd-0.1.1000/wine
         rm "$file"
-    - name: Build LLVM 15.0.7 for iOS (two-stage, per build/dxmt-ios/README.md)
-      continue-on-error: true
+    - name: Fetch and verify the release Metal Shader Converter
       shell: bash
       run: |
-        git clone --depth 1 --branch llvmorg-15.0.7 \
-          https://github.com/llvm/llvm-project.git toolchains/llvm-project
-        # README: Apple ld rejects --gc-sections; make the Darwin branch cover iOS
-        sed -i '' 's/MATCHES "Darwin"/MATCHES "Darwin|iOS"/' \
-          toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake
-        grep -n 'Darwin|iOS' toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake | head
-        # The same for -Wl,-z,defs on shared libraries (libLTO.dylib): Xcode 27's ld refuses "-z" (build 672, the M5 Max);
-        # older Xcode ignored it. Static libraries, the ones DXMT links, are not affected.
-        sed -i '' 's/CMAKE_SYSTEM_NAME MATCHES "Darwin|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/CMAKE_SYSTEM_NAME MATCHES "Darwin|iOS|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/' \
-          toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake
-        grep -n 'Darwin|iOS|FreeBSD' toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake | head
-
-        # stage 1: host llvm-tblgen only (use Xcode clang, not brew's newer one)
-        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-host-build -G Ninja \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-          -DLLVM_TARGETS_TO_BUILD="" -DLLVM_INCLUDE_TESTS=Off \
-          -DLLVM_INCLUDE_EXAMPLES=Off -DLLVM_INCLUDE_BENCHMARKS=Off \
-          > "$GITHUB_WORKSPACE/llvm-host-cfg.log" 2>&1
-        cmake --build toolchains/llvm-host-build --target llvm-tblgen \
-          -j"$(sysctl -n hw.ncpu)" > "$GITHUB_WORKSPACE/llvm-host-build.log" 2>&1
-
-        # stage 2: iOS target libs, reusing host tblgen
-        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-ios-build -G Ninja \
-          -DCMAKE_SYSTEM_NAME=iOS \
-          -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
-          -DCMAKE_OSX_ARCHITECTURES=arm64 \
-          -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-          -DLLVM_TABLEGEN="$GITHUB_WORKSPACE/toolchains/llvm-host-build/bin/llvm-tblgen" \
-          -DCMAKE_MACOSX_BUNDLE=OFF \
-          -DLLVM_BUILD_UTILS=Off -DLLVM_BUILD_TOOLS=Off \
-          -DLLVM_TARGETS_TO_BUILD="" \
-          -DLLVM_INCLUDE_TESTS=Off -DLLVM_INCLUDE_EXAMPLES=Off \
-          -DLLVM_INCLUDE_BENCHMARKS=Off -DLLVM_INCLUDE_UTILS=Off \
-          -DLLVM_ENABLE_TERMINFO=Off -DLLVM_ENABLE_LIBXML2=Off \
-          -DLLVM_ENABLE_ZSTD=Off -DLLVM_ENABLE_ZLIB=Off \
-          > "$GITHUB_WORKSPACE/llvm-ios-cfg.log" 2>&1
-        cmake --build toolchains/llvm-ios-build -j"$(sysctl -n hw.ncpu)" \
-          > "$GITHUB_WORKSPACE/llvm-ios-build.log" 2>&1
-    - name: Verify LLVM iOS build
+        set -euo pipefail
+        lib=app/Madeira/d3d12/libmetalirconverter.dylib
+        curl --fail --location --retry 4 -o "$lib" https://raw.githubusercontent.com/willfaust/Madeira/8a8cabebe5fdf159af0a4c69fcff85b3b1fc4e05/app/Madeira/d3d12/libmetalirconverter.dylib
+        echo "073f903be98e973ff38f4d79f2c48d61ef938754a77b1caedda79c9f05a068c2  $lib" | shasum -a 256 -c -
+    - name: Locate Metal Shader Converter headers
       shell: bash
       run: |
-        set +e
-        shopt -s nullglob
-        LIBS=(toolchains/llvm-ios-build/lib/*.a)
-        N=${#LIBS[@]}
-        echo "llvm-ios-build static libs: $N"
-        echo "::notice::llvm-ios-build has $N static libs"
-        echo "-- toolchains tree --"
-        ls -la toolchains 2>&1 | head -20
-        ls -la toolchains/llvm-ios-build 2>&1 | head -20
-        if [ "$N" -lt 5 ]; then
-          for L in llvm-host-cfg llvm-host-build llvm-ios-cfg llvm-ios-build; do
-            if [ -f "$L.log" ]; then
-              T=$(tail -n 30 "$L.log" | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
-              echo "::error::$L.log tail :: $T"
-            else
-              echo "::error::$L.log MISSING"
-            fi
-          done
+        INC="$GITHUB_WORKSPACE/madeira-d3d12/third_party/metal-shader-converter/include"
+        if ! bash -c 'source build/madeira-d3d12/deps.sh'; then
+          echo "::error::the vendored Metal Shader Converter does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
           exit 1
         fi
+        echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
+        V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
+        echo "::notice::Metal Shader Converter $V from the repository: headers vendored, iOS library tracked"
     - name: Ensure Metal compiler
       shell: bash
       run: |
@@ -565,17 +611,6 @@ jobs:
           xxd -i "$s.air" | sed "s/${s}_air/${s}/g" > "$s.h"
         done
         ls -la
-    - name: Locate Metal Shader Converter headers
-      shell: bash
-      run: |
-        INC="$GITHUB_WORKSPACE/madeira-d3d12/third_party/metal-shader-converter/include"
-        if ! bash -c 'source build/madeira-d3d12/deps.sh'; then
-          echo "::error::the vendored Metal Shader Converter does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
-          exit 1
-        fi
-        echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
-        V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
-        echo "::notice::Metal Shader Converter $V from the repository: headers vendored, iOS library tracked"
     - name: Apply the release source patches
       shell: bash
       run: |
@@ -656,6 +691,96 @@ jobs:
         python3 tools/patch-winemetal-lsfg-pacing.py
         python3 tools/patch-winemetal-vt-interp.py
         python3 tools/patch-winemetal-frames-made.py
+    - name: Identify the Xcode toolchain
+      shell: bash
+      run: |
+        echo "build=$(xcodebuild -version | tail -1 | awk '{print $NF}')" >> "$GITHUB_OUTPUT"
+      id: xcode
+    - uses: actions/cache/restore@v4
+      id: llvm_cache
+      with:
+        path: |-
+          toolchains/llvm-project/llvm/include
+          toolchains/llvm-ios-build/include
+          toolchains/llvm-ios-build/lib/*.a
+        key: bcd-1000-llvm-15-ios-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}
+    - name: Build LLVM 15.0.7 for iOS (two-stage, per build/dxmt-ios/README.md)
+      continue-on-error: true
+      shell: bash
+      run: |
+        git clone --depth 1 --branch llvmorg-15.0.7 \
+          https://github.com/llvm/llvm-project.git toolchains/llvm-project
+        # README: Apple ld rejects --gc-sections; make the Darwin branch cover iOS
+        sed -i '' 's/MATCHES "Darwin"/MATCHES "Darwin|iOS"/' \
+          toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake
+        grep -n 'Darwin|iOS' toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake | head
+        # The same for -Wl,-z,defs on shared libraries (libLTO.dylib): Xcode 27's ld refuses "-z" (build 672, the M5 Max);
+        # older Xcode ignored it. Static libraries, the ones DXMT links, are not affected.
+        sed -i '' 's/CMAKE_SYSTEM_NAME MATCHES "Darwin|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/CMAKE_SYSTEM_NAME MATCHES "Darwin|iOS|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/' \
+          toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake
+        grep -n 'Darwin|iOS|FreeBSD' toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake | head
+
+        # stage 1: host llvm-tblgen only (use Xcode clang, not brew's newer one)
+        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-host-build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+          -DLLVM_TARGETS_TO_BUILD="" -DLLVM_INCLUDE_TESTS=Off \
+          -DLLVM_INCLUDE_EXAMPLES=Off -DLLVM_INCLUDE_BENCHMARKS=Off \
+          > "$GITHUB_WORKSPACE/llvm-host-cfg.log" 2>&1
+        cmake --build toolchains/llvm-host-build --target llvm-tblgen \
+          -j"$(sysctl -n hw.ncpu)" > "$GITHUB_WORKSPACE/llvm-host-build.log" 2>&1
+
+        # stage 2: iOS target libs, reusing host tblgen
+        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-ios-build -G Ninja \
+          -DCMAKE_SYSTEM_NAME=iOS \
+          -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+          -DLLVM_TABLEGEN="$GITHUB_WORKSPACE/toolchains/llvm-host-build/bin/llvm-tblgen" \
+          -DCMAKE_MACOSX_BUNDLE=OFF \
+          -DLLVM_BUILD_UTILS=Off -DLLVM_BUILD_TOOLS=Off \
+          -DLLVM_TARGETS_TO_BUILD="" \
+          -DLLVM_INCLUDE_TESTS=Off -DLLVM_INCLUDE_EXAMPLES=Off \
+          -DLLVM_INCLUDE_BENCHMARKS=Off -DLLVM_INCLUDE_UTILS=Off \
+          -DLLVM_ENABLE_TERMINFO=Off -DLLVM_ENABLE_LIBXML2=Off \
+          -DLLVM_ENABLE_ZSTD=Off -DLLVM_ENABLE_ZLIB=Off \
+          > "$GITHUB_WORKSPACE/llvm-ios-cfg.log" 2>&1
+        cmake --build toolchains/llvm-ios-build -j"$(sysctl -n hw.ncpu)" \
+          > "$GITHUB_WORKSPACE/llvm-ios-build.log" 2>&1
+      if: steps.llvm_cache.outputs.cache-hit != 'true'
+    - name: Verify LLVM iOS build
+      shell: bash
+      run: |
+        set +e
+        shopt -s nullglob
+        LIBS=(toolchains/llvm-ios-build/lib/*.a)
+        N=${#LIBS[@]}
+        echo "llvm-ios-build static libs: $N"
+        echo "::notice::llvm-ios-build has $N static libs"
+        echo "-- toolchains tree --"
+        ls -la toolchains 2>&1 | head -20
+        ls -la toolchains/llvm-ios-build 2>&1 | head -20
+        if [ "$N" -lt 5 ]; then
+          for L in llvm-host-cfg llvm-host-build llvm-ios-cfg llvm-ios-build; do
+            if [ -f "$L.log" ]; then
+              T=$(tail -n 30 "$L.log" | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+              echo "::error::$L.log tail :: $T"
+            else
+              echo "::error::$L.log MISSING"
+            fi
+          done
+          exit 1
+        fi
+    - uses: actions/cache/save@v4
+      if: steps.llvm_cache.outputs.cache-hit != 'true'
+      with:
+        path: |-
+          toolchains/llvm-project/llvm/include
+          toolchains/llvm-ios-build/include
+          toolchains/llvm-ios-build/lib/*.a
+        key: bcd-1000-llvm-15-ios-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}
     - name: Build dxmt-ios
       shell: bash
       run: |
@@ -706,11 +831,46 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
+    - name: Reuse the verified native component from the first build when available
+      shell: bash
+      run: |
+        set -euo pipefail
+        base=fa76a131f5e9dc9228a7c955326fe833017daf4f
+        run_id=47646994725
+        echo "hit=false" >> "$GITHUB_OUTPUT"
+        # This applies only to the workflow-only correction immediately after this build.
+        parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
+        [ "$parent" = "$base" ] || exit 0
+        files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')
+        [ "$files" = ".github/workflows/build-patched.yml" ] || exit 0
+        [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)" = "$base" ]
+        for attempt in $(seq 1 90); do
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="pairing") | (.conclusion // .status)')
+          case "$status" in
+            success) break ;;
+            in_progress|queued) sleep 30 ;;
+            *) exit 0 ;;
+          esac
+        done
+        [ "$status" = success ] || exit 0
+        meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" --jq '.artifacts[] | select(.name=="pairing-lib" and (.expired|not)) | [.id,.digest] | @tsv')
+        [ -n "$meta" ] || exit 0
+        read -r id digest <<< "$meta"
+        file="$RUNNER_TEMP/pairing-lib.zip"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$file"
+        echo "${digest#sha256:}  $file" | shasum -a 256 -c -
+        unzip -p "$file" pairing-lib.tgz > "$RUNNER_TEMP/pairing-lib.tgz"
+        tar -tzf "$RUNNER_TEMP/pairing-lib.tgz" > /dev/null
+        echo "hit=true" >> "$GITHUB_OUTPUT"
+      id: reuse
+      env:
+        GH_TOKEN: ${{ github.token }}
     - name: Check the iPad SDK
       shell: bash
       run: |
         xcodebuild -version
         xcrun --sdk iphoneos --show-sdk-version
+      if: steps.reuse.outputs.hit != 'true'
     - name: Build libmadeira_rppairing.a (Built-in StikJIT pairing)
       shell: bash
       run: |
@@ -718,10 +878,12 @@ jobs:
         command -v rustup >/dev/null || { echo "::error::rustup is not available on this runner"; exit 1; }
         rustup target add aarch64-apple-ios
         bash build/rppairing-ios/build.sh
+      if: steps.reuse.outputs.hit != 'true'
     - name: Collect pairing-lib
       shell: bash
       run: |
         tar -czf "$RUNNER_TEMP/pairing-lib.tgz" app/Madeira/libmadeira_rppairing.a app/Madeira/legal/LICENSES-rppairing-crates.txt
+      if: steps.reuse.outputs.hit != 'true'
     - uses: actions/upload-artifact@v4
       with:
         name: pairing-lib
