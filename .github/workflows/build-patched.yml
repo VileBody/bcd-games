@@ -771,6 +771,8 @@ jobs:
         esac
         echo "n=$n" >> "$GITHUB_OUTPUT"
         echo "::notice::build $n (GitHub run #${{ github.run_number }})"
+    - name: Check the retained Titanfall 2 offline profile
+      run: python3 tests/host/check-ea-offline.py
     - name: Check the template migration
       shell: bash
       run: |

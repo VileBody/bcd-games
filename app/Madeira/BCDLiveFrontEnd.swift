@@ -20,7 +20,7 @@ import UIKit
 /// so BCD's interface never takes the GameController handlers the engine sets.
 /// Engine-bound: the preview build leaves this file out (tools/ui-preview.py, ENGINE_BOUND).
 struct BCDLiveFrontEnd: View {
-    let play: (LibraryEntry) -> Void
+    let play: (LibraryEntry, Bool) -> Void
     let enableJIT: () -> Void
     let startDock: (DockGame, Bool) -> Void
 

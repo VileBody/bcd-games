@@ -1533,13 +1533,13 @@ struct ContentView: View {
     /// Play in the library (Library.swift): checks that a session can start,
     /// applies the entry's launch profile and runs the same full sequence as the
     /// developer interface's buttons.
-    private func launchLibraryEntry(_ entry: LibraryEntry) {
+    private func launchLibraryEntry(_ entry: LibraryEntry, offline: Bool = false) {
         // Round 660 (M140, owner 2026-11-15): a game whose earlier session ended unclean and whose verdict is still being written waits for
         // it first, off the main thread and at most 5 s, then comes back here once (AutoTune.holdPlayForVerdict); any other Play goes on.
         let spinner: (Bool) -> Void = { on in   // the Play button's spinner; the JIT step after the wait sets it again when JIT is off
             if on { library.startingJIT = entry.id } else if library.startingJIT == entry.id { library.startingJIT = nil }
         }
-        if AutoTune.holdPlayForVerdict(entry, spinner: spinner, then: { launchLibraryEntry(entry) }) { return }
+        if AutoTune.holdPlayForVerdict(entry, spinner: spinner, then: { launchLibraryEntry(entry, offline: offline) }) { return }
         // A game on an external drive (Settings › Storage › External drives): when the drive is not open, its saved folder is
         // opened again without the picker; if the program is still out of reach, say so. Nothing here for any other game.
         if let drive = ExternalDrives.driveName(library: entry.relativePath) {
@@ -1594,7 +1594,7 @@ struct ContentView: View {
             return
         }
         if let appID = entry.steamAppID {
-            guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) }) else { return }
+            guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry, offline: offline) }) else { return }
             guard entry.steamProgram?.isEmpty == false else {
                 library.error = "No program is set for this game. Pick one in Game details › Steam › Program."; return
             }
@@ -1612,22 +1612,22 @@ struct ContentView: View {
         // The same precondition runWineFullSequence checks: the JIT pool is
         // taken at launch, through the debugger. Without it, Play enables JIT and
         // continues from here once it is on.
-        guard jitReadyForLaunch(entry: entry.id, then: { startLibraryEntry(entry) }) else { return }
-        startLibraryEntry(entry)
+        guard jitReadyForLaunch(entry: entry.id, then: { startLibraryEntry(entry, offline: offline) }) else { return }
+        startLibraryEntry(entry, offline: offline)
     }
 
     /// The rest of Play, with JIT on: checks the entry's launch profile and starts it.
-    private func startLibraryEntry(_ entry: LibraryEntry) {
+    private func startLibraryEntry(_ entry: LibraryEntry, offline: Bool) {
         // madeira-bcd (2026-10-22): an Epic game BCD installed starts signed in: its one-time code is fetched first and this start runs
         // again with it (BCDEpicStart.swift). Any other entry, and Epic off (env.BCD_EPIC = 0), go straight on.
-        guard !BCDEpic.enabled || BCDEpic.shared.preLaunch(entry, retry: { startLibraryEntry(entry) }) else { return }
+        guard !BCDEpic.enabled || BCDEpic.shared.preLaunch(entry, retry: { startLibraryEntry(entry, offline: offline) }) else { return }
         // madeira-bcd (round 632, GOG parts): an installed GOG game's install script writes its registry values into the prefix before
         // the start (BCDGOG.prepareStart, BCDGOGRegistry). No session runs here; any other entry, and GOG off, are not touched.
         if BCDGOG.enabled { BCDGOG.shared.prepareStart(entry) }
         // madeira-bcd (2026-11-05): the experimental EA store (off by default): an EA game BCD installed first gets its licence, the registry keys, the EA
         // app's environment and the stand-in for the EA app's local service, and this start runs again (SwiftEA/EALibrary.preLaunch). Any other
         // start clears that environment if an EA start set it. EA off (env.BCD_EA unset or 0): nothing here.
-        guard !EALibrary.enabled || EALibrary.shared.preLaunch(entry, retry: { startLibraryEntry(entry) }) else { return }
+        guard (!EALibrary.enabled && !offline) || EALibrary.shared.preLaunch(entry, offline: offline, retry: { startLibraryEntry(entry, offline: offline) }) else { return }
         // madeira-bcd (lead, 2026-10-24): a launcher's own library entry (Battle.net, EA app) started from its library tile takes the
         // launcher's current block of lines too, as the Launchers tab's Open does (BCDLaunchersLive.entry). Build 597's Battle.net
         // fix never reached the owner's session because it was started from the tile and the block was still build 594's. Only the
@@ -1660,12 +1660,12 @@ struct ContentView: View {
         // whose switch is on gets BCD's answer on the Galaxy SDK's local port while it runs. The first such start of a build reads the game's
         // Galaxy client from GOG first and runs this start again. Any other start goes straight on and opens nothing.
         let galaxyEntry = entry
-        guard BCDGOGGalaxy.shared.preLaunch(galaxyEntry, retry: { startLibraryEntry(galaxyEntry) }) else { return }
+        guard BCDGOGGalaxy.shared.preLaunch(galaxyEntry, retry: { startLibraryEntry(galaxyEntry, offline: offline) }) else { return }
         // madeira-bcd (branch steam-client, 2026-11-21, milestone M1): Steam for Windows (Valve's own steam.exe in the Wine desktop; experimental,
         // off unless Settings › BCD Dock › Steam for Windows turns it on; BCDSteamDesktopLive.swift). Its start first waits for BCD's own Steam
         // connection to log off (it stays off until the session has ended) and writes the registry values, then comes back here once. Last
         // before the launch is set up, so nothing after it can stop the start and leave the account held. Any other entry goes straight on.
-        guard BCDSteamDesktopLive.preLaunch(&entry, retry: { startLibraryEntry($0) }) else { return }
+        guard BCDSteamDesktopLive.preLaunch(&entry, retry: { startLibraryEntry($0, offline: offline) }) else { return }
         entry.configureLaunch()
         // madeira-bcd: the game's own options (LibraryBCD.swift); this run's
         // log is named below, by upstream's rule (the program a launch starts).

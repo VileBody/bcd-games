@@ -41,6 +41,11 @@ struct EAInstalledGame: Codable, Sendable {
     var entryID: UUID? = nil
     var cover: URL? = nil
 
+    var supportsOfflinePlay: Bool {
+        let path = launchExe.replacingOccurrences(of: "\\", with: "/")
+        return (path as NSString).lastPathComponent.caseInsensitiveCompare("Titanfall2.exe") == .orderedSame
+    }
+
     var programPath: String { folder + "/" + launchExe }
     var windowsInstallPath: String { "C:\\" + folder.replacingOccurrences(of: "/", with: "\\") }
 }
@@ -81,6 +86,7 @@ struct EAInstalledGame: Codable, Sendable {
     private var watchers = Set<AnyCancellable>()   // madeira-bcd
     private var timer: Timer?
     private var grace: UIBackgroundTaskIdentifier = .invalid
+    private let service = EAService.shared
     private let api = EAAPI.shared
     private let downloader = EADownloader()
     /// The game whose launch Madeira prepared (its environment and service), until the session ends.
@@ -141,7 +147,10 @@ struct EAInstalledGame: Codable, Sendable {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.endGrace(); self?.resumeFromBackground() }
         }
-        if signedIn, owned.isEmpty { Task { await refreshLibrary(interactive: false) } }
+        // The installed offline-capable card is already on disk. A manual library refresh still fetches the catalog.
+        if signedIn, owned.isEmpty, !installed.values.contains(where: { $0.supportsOfflinePlay }) {
+            Task { await refreshLibrary(interactive: false) }
+        }
     }
 
     private func loadCache(account: String) {
@@ -479,12 +488,18 @@ struct EAInstalledGame: Codable, Sendable {
     /// Everything an EA game needs before its session starts: a valid sign-in, its
     /// licence for this machine, the registry keys, the EA app's environment and the
     /// local service. Throws with a message for the player when something is missing.
-    func prepareLaunch(_ entry: LibraryEntry, id: String) async throws {
+    func prepareLaunch(_ entry: LibraryEntry, id: String, offline: Bool = false) async throws {
         guard let record = installed[id], record.entryID == entry.id else { throw EAAPIError.invalid("not-installed") }   // madeira-bcd: the record names its entry
         let session: EASession
-        do { session = try await api.validSession() } catch {
-            handle(error, context: "launch id=\(id)", report: false)
-            throw error
+        if offline {
+            guard Self.enabled, record.supportsOfflinePlay, downloads[id] == nil,
+                  let local = api.account(), !local.userID.isEmpty else { throw EAAPIError.offlineUnavailable }
+            session = local
+        } else {
+            do { session = try await api.validSession() } catch {
+                handle(error, context: "launch id=\(id)", report: false)
+                throw error
+            }
         }
         // The machine BCD's launch of this game reports (build/win32u-unix/sysparams_ios.c, FEX's CPUID): the graphics card, the AVX switch and
         // the classic-CPUID switch this game's lines and settings choose (BCDEAMachine); the device's own card and no AVX otherwise.
@@ -493,11 +508,17 @@ struct EAInstalledGame: Codable, Sendable {
         if machine.classicCPUID { profile.cpuEDX |= BCDEAMachine.classicEDXBits }
         let folder = Self.drive.appendingPathComponent(record.folder, isDirectory: true)
         let activation = EALicense.activation(gameFolder: folder)
+        if offline && !activation.required { throw EAAPIError.offlineUnavailable }
         if activation.required {
             guard !record.contentID.isEmpty else { throw EAAPIError.license("the game's content id is unknown") }
             let (hash, _) = profile.machineHash(version: activation.hashVersion)
             let current = EALicense.current(contentID: record.contentID, drive: Self.drive)
-            if EALicense.needsRenewal(current, machineHash: hash, userID: session.userID) {
+            if offline {
+                guard let current, current.contentID == record.contentID, current.userID == session.userID,
+                      current.startTime.map({ $0 <= Date() }) == true,
+                      !EALicense.needsRenewal(current, machineHash: hash, userID: session.userID)
+                else { throw EAAPIError.offlineUnavailable }
+            } else if EALicense.needsRenewal(current, machineHash: hash, userID: session.userID) {
                 _ = try await EALicense.renew(api: api, contentID: record.contentID, profile: profile, activation: activation, drive: Self.drive)
             } else {
                 EALog.event("[ea-license] kept content=\(record.contentID) hash-version=\(activation.hashVersion)")
@@ -507,31 +528,43 @@ struct EAInstalledGame: Codable, Sendable {
         // The short-lived token the EA app hands a game (EALaunchUserAuthToken); a game
         // that never reads it still starts, so a failure here is logged, not fatal.
         var opaque = ""
-        do {
-            opaque = try await api.exchange(clientID: EAAPI.clientID, responseType: "token",
-                                            scopes: ["basic.commerce.cartv2", "service.atom", "dp.client.default", "signin", "social_recommendation_user",
-                                                     "basic.optin.write", "basic.commerce.cartv2.write", "basic.billing", "external.social_information_ups_admin"],
-                                            tokenFormat: "OPAQUE", expiresIn: 550, profile: profile)
-        } catch {
-            handle(error, context: "launch token id=\(id)", report: false)
+        if !offline {
+            do {
+                opaque = try await api.exchange(clientID: EAAPI.clientID, responseType: "token",
+                                                scopes: ["basic.commerce.cartv2", "service.atom", "dp.client.default", "signin", "social_recommendation_user",
+                                                         "basic.optin.write", "basic.commerce.cartv2.write", "basic.billing", "external.social_information_ups_admin"],
+                                                tokenFormat: "OPAQUE", expiresIn: 550, profile: profile)
+            } catch {
+                handle(error, context: "launch token id=\(id)", report: false)
+            }
         }
         let launchID = UUID().uuidString.lowercased()
-        let environment: [String: String] = [
-            "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": "EA", "EAExternalSource": "EA", "EAFreeTrialGame": "false",
-            "EAGameLocale": "en_US", "EAGenericAuthToken": session.accessToken, "EALaunchCode": "unavailable", "EALaunchOwner": "EA",
-            "EALaunchEAID": session.displayName, "EALaunchEnv": "production", "EALaunchOfflineMode": "false", "EALsxPort": String(EAService.port),
-            "EARtPLaunchCode": String(EALSXCrypto.launchCode()), "EASecureLaunchTokenTemp": session.userID, "EASteamProxyIpcPort": "0",
-            "OriginSessionKey": launchID, "ContentId": record.contentID, "EAOnErrorExitRetCode": "1", "EAConnectionId": id, "EALicenseToken": id,
-            "EALaunchUserAuthToken": opaque, "EAAccessTokenJWS": session.accessToken,
-        ]
+        let environment: [String: String]
+        if offline {
+            // Only local routing and account metadata reach the game. EA verifies its original licence file.
+            environment = ["EALaunchOfflineMode": "true", "EALsxPort": String(EAService.port),
+                           "EARtPLaunchCode": String(EALSXCrypto.launchCode()), "OriginSessionKey": launchID,
+                           "ContentId": record.contentID, "EALaunchEAID": session.displayName,
+                           "EALaunchEnv": "production", "EAOnErrorExitRetCode": "1"]
+        } else {
+            environment = [
+                "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": "EA", "EAExternalSource": "EA", "EAFreeTrialGame": "false",
+                "EAGameLocale": "en_US", "EAGenericAuthToken": session.accessToken, "EALaunchCode": "unavailable", "EALaunchOwner": "EA",
+                "EALaunchEAID": session.displayName, "EALaunchEnv": "production", "EALaunchOfflineMode": "false", "EALsxPort": String(EAService.port),
+                "EARtPLaunchCode": String(EALSXCrypto.launchCode()), "EASecureLaunchTokenTemp": session.userID, "EASteamProxyIpcPort": "0",
+                "OriginSessionKey": launchID, "ContentId": record.contentID, "EAOnErrorExitRetCode": "1", "EAConnectionId": id, "EALicenseToken": id,
+                "EALaunchUserAuthToken": opaque, "EAAccessTokenJWS": session.accessToken,
+            ]
+        }
         Self.clearEnvironment()
         for (name, value) in environment { setenv(name, value, 1) }
         environmentSet = true
-        try EAService.shared.start(EAServiceContext(
+        try service.start(EAServiceContext(
             offerID: id, contentID: record.contentID, title: record.title, version: record.version, multiplayerID: record.multiplayerID,
-            userID: session.userID, personaID: session.personaID, displayName: session.displayName, profile: profile, hashVersion: activation.hashVersion))
+            userID: session.userID, personaID: session.personaID, displayName: session.displayName, profile: profile, hashVersion: activation.hashVersion, offline: offline))
         launched = id
         startTimer()
+        if offline { EALog.event("[ea-launch] offline, using the local licence"); return }
         let hasUserToken = !opaque.isEmpty
         EALog.event("[ea-launch] id=\(id) content=\(record.contentID) licence=\(activation.required ? "checked" : "none") token=\(hasUserToken ? 1 : 0)")
     }
@@ -540,7 +573,7 @@ struct EAInstalledGame: Codable, Sendable {
     private func launchEnded() {
         guard launched != nil else { return }
         launched = nil
-        EAService.shared.stop()
+        service.stop()
         clearEnvironmentIfSet()
     }
 
@@ -627,31 +660,32 @@ struct EAInstalledGame: Codable, Sendable {
 
     /// The entry that is being prepared and the one that has been (a retry of the start takes it).
     private var preparing: UUID?
-    private var prepared: UUID?
+    private var prepared: (entry: UUID, offline: Bool)?
 
     /// Hook in ContentView.startLibraryEntry, before anything else of a start (like BCDEpic.preLaunch): true when the start may go on now.
     /// A start of any game that is not an installed EA game clears the EA app's environment if a past start set it, and goes on. For an EA
     /// game, false: BCD gets the licence, the registry keys, the environment and the stand-in service first (prepareLaunch), then calls
     /// `retry` (the same start again), which takes the true; or tells the player what is missing.
-    func preLaunch(_ entry: LibraryEntry, retry: @escaping () -> Void) -> Bool {
+    func preLaunch(_ entry: LibraryEntry, offline: Bool = false, retry: @escaping () -> Void) -> Bool {
         guard let id = offer(forEntry: entry.id) else {
+            if offline { LibraryModel.shared.error = EAAPIError.offlineUnavailable.localizedDescription; return false }
             clearEnvironmentIfSet()
             return true
         }
-        if prepared == entry.id { prepared = nil; return true }
+        if prepared?.entry == entry.id && prepared?.offline == offline { prepared = nil; return true }
         if preparing != nil { return false }
         preparing = entry.id
         Task { @MainActor in
             defer { preparing = nil }
             do {
-                try await prepareLaunch(entry, id: id)
+                try await prepareLaunch(entry, id: id, offline: offline)
                 guard LibraryModel.shared.current == nil, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
                     EALog.event("[ea-launch] id=\(id) dropped: a session is running")
                     launchEnded()
                     clearEnvironmentIfSet()
                     return
                 }
-                prepared = entry.id
+                prepared = (entry.id, offline)
                 retry()
             } catch {
                 EALog.event("[ea-launch] id=\(id) not started: \((error as? EAAPIError)?.reason ?? String(describing: type(of: error)))")

@@ -43,6 +43,8 @@ import os
 
     /// ContentView's Play (launchLibraryEntry) and Enable JIT, from BCDLiveFrontEnd.
     private var launch: ((LibraryEntry) -> Void)?
+    private var offlineLaunch: ((LibraryEntry) -> Void)?
+    private var afterGraphicsTip: (() -> Void)?
     private var requestJIT: (() -> Void)?
     /// ContentView's own BCD Dock start (BCDLiveFrontEnd hands it in): Settings › BCD Dock.
     var dockStart: ((DockGame, Bool) -> Void)?
@@ -159,13 +161,15 @@ import os
 
     // MARK: - From BCDLiveFrontEnd
 
-    func connect(play: @escaping (LibraryEntry) -> Void, enableJIT: @escaping () -> Void) {
+    func connect(play: @escaping (LibraryEntry, Bool) -> Void, enableJIT: @escaping () -> Void) {
         // Every start (GOG, a game from Files or the desktop, Steam) hands its entry to ContentView's
         // Play through here, which first notes which game it is (`playing`).
-        launch = { [weak self] entry in
+        let start = { [weak self] (entry: LibraryEntry, offline: Bool) in
             if let game = self?.startingGame { self?.playing = (entry.id, game) }
-            play(entry)
+            play(entry, offline)
         }
+        launch = { start($0, false) }
+        offlineLaunch = { start($0, true) }
         requestJIT = enableJIT
     }
 
@@ -619,7 +623,10 @@ import os
 
     // MARK: - BCDActions
 
-    func play(_ game: BCDGame) {
+    func play(_ game: BCDGame) { schedulePlay(game, offline: false) }
+    func playOffline(_ game: BCDGame) { schedulePlay(game, offline: true) }
+
+    private func schedulePlay(_ game: BCDGame, offline: Bool) {
         let library = LibraryModel.shared
         if library.desktopHome, library.current != nil {
             library.error = "Windows is still running. On Home, choose Open under Windows desktop to return to it, or Stop before starting a game."
@@ -629,7 +636,7 @@ import os
         starting = true
         settled { [weak self] in
             self?.starting = false
-            self?.start(game)
+            self?.start(game, offline: offline)
         }
     }
 
@@ -643,7 +650,13 @@ import os
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.settled(work, tries: tries + 1) }
     }
 
-    private func start(_ game: BCDGame) {
+    private func start(_ game: BCDGame, offline: Bool = false) {
+        if offline {
+            guard game.supportsOfflinePlay, let offlineLaunch, let entry = eaPlayEntry(game) else { return }
+            startingGame = game.id
+            begin(entry, offlineLaunch)
+            return
+        }
         guard let launch else { return }
         startingGame = game.id
         if let entry = gogPlayEntry(game) { begin(entry, launch); return }
@@ -689,9 +702,10 @@ import os
     }
 
     /// A start: a heavy game's one-time graphics tip first (BCDGraphicsTip), else the game at once.
-    private func begin(_ entry: LibraryEntry, _ launch: (LibraryEntry) -> Void) {
+    private func begin(_ entry: LibraryEntry, _ launch: @escaping (LibraryEntry) -> Void) {
         if BCDGraphicsTip.due(entry) {
             LogStore.shared.log("[graphics-tip] \(entry.title): the one-time tip before the first start")
+            afterGraphicsTip = { launch(entry) }
             graphicsTip = entry
             return
         }
@@ -704,7 +718,9 @@ import os
         graphicsTip = nil
         BCDGraphicsTip.markShown(entry)
         LogStore.shared.log("[graphics-tip] \(entry.title): OK, starting")
-        launch?(entry)
+        let resume = afterGraphicsTip
+        afterGraphicsTip = nil
+        resume?()
     }
 
     func install(_ game: BCDGame, place: BCDInstallPlace) {

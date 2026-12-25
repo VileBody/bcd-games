@@ -28,6 +28,7 @@ struct EAServiceContext: Sendable {
     var displayName: String
     var profile: EAHardwareProfile
     var hashVersion: Int
+    var offline = false
 }
 
 final class EAService: @unchecked Sendable {
@@ -212,6 +213,22 @@ final class EAService: @unchecked Sendable {
 
         /// The response body for a request, or nil for one that gets no answer.
         private func answer(_ request: EALSXRequest, context: EAServiceContext, api: EAAPI) async -> String? {
+            if context.offline {
+                // Only the handshake and static service list use the ordinary local path.
+                // New and online-only SDK calls fail closed, without entering its API handlers.
+                switch request.name {
+                case "ChallengeResponse", "GetConfig": break
+                case "GetInternetConnectedState":
+                    return EAXML.element("InternetConnectedState", [("connected", "0")])
+                case "GetProfile":
+                    return EAXML.element("GetProfileResponse", [("UserId", context.userID),
+                        ("PersonaId", context.personaID), ("Persona", context.displayName)])
+                case "RequestLicense": return EAXML.element("RequestLicenseResponse", [("License", "")])
+                case "GetAuthCode": return EAXML.element("AuthCode", [("value", "")])
+                case "QueryEntitlements": return EAXML.element("QueryEntitlementsResponse")
+                default: return EAXML.element("ErrorSuccess", [("Code", "-1"), ("Description", "Offline")])
+                }
+            }
             switch request.name {
             case "ChallengeResponse":
                 guard let response = request.attribute("response"), EALSXCrypto.checkChallengeResponse(response, challenge: challenge) else {

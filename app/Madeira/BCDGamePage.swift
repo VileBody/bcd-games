@@ -546,6 +546,7 @@ extension BCDGameDetailBackend {
 /// Everything the page can do for a game.
 enum BCDGameAction: Hashable {
     case play
+    case playOffline
     case install(BCDInstallPlace)
     case update
     case pause
@@ -584,7 +585,7 @@ enum BCDGameAction: Hashable {
     /// the page closes first, so BCD's live store can show it there.
     var closesPage: Bool {
         switch self {
-        case .play, .install, .installChoosingDLC, .repair, .enableJIT, .signIn, .uninstall, .removeFromLibrary: return true
+        case .play, .playOffline, .install, .installChoosingDLC, .repair, .enableJIT, .signIn, .uninstall, .removeFromLibrary: return true
         default: return false
         }
     }
@@ -993,6 +994,11 @@ struct BCDGamePagePlan: Equatable {
             others.append(Choice(action: .cancelDownload, title: "Stop", symbol: "xmark"))
             progress = Self.progress(game.state, download)
         }
+        if playable && game.supportsOfflinePlay {
+            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
+            others.insert(Choice(action: .playOffline, title: russian ? "Играть офлайн" : "Play offline",
+                                 symbol: "wifi.slash"), at: 0)
+        }
         if playable {
             notes += details.blockers.map { Note(text: $0, warning: true) }
             if system.jit == .off {
@@ -1299,6 +1305,7 @@ struct BCDGamePending: Equatable {
         switch action {
         // Play, Install and Update are the store's actions and nothing else: BCD's live store starts them.
         case .play: store?.actions?.play(game)
+        case .playOffline: store?.actions?.playOffline(game)
         case .install(let place): store?.actions?.install(game, place: place)
         case .chooseDLC(let place):
             if let offer = details.dlcOffer { chooser = BCDDLCChooser(place: place, offer: offer, gameBytes: game.size ?? 0) }

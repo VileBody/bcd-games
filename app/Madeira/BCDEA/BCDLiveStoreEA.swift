@@ -70,6 +70,7 @@ extension BCDLiveStore {
         for i in games.indices {
             guard let id = byEntry[games[i].id], let record = ea.installed[id] else { continue }
             var game = games[i]
+            game.supportsOfflinePlay = record.supportsOfflinePlay
             game.id = Self.eaID(id)
             game.store = .ea
             game.title = record.title
@@ -89,6 +90,7 @@ extension BCDLiveStore {
         }
         for other in others {
             var game = BCDGame(id: Self.eaID(other.id), title: other.title, store: .ea, state: eaState(other.id), size: ea.installed[other.id]?.installBytes)
+            game.supportsOfflinePlay = ea.installed[other.id]?.supportsOfflinePlay == true
             if ea.installed[other.id] == nil {
                 if case .known(_, let install)? = ea.sizes[other.id], install > 0 { game.size = install }
                 if let progress = ea.downloads[other.id]?.progress, progress.totalBytes > 0 { game.size = Int64(clamping: progress.totalBytes) }
@@ -169,7 +171,13 @@ extension BCDLiveStore {
     /// Hook in refreshLibrary(): the EA list read again.
     func eaRefresh() {
         guard EALibrary.enabled, EALibrary.shared.signedIn else { return }
-        Task { await EALibrary.shared.refreshLibrary(interactive: true) }
+        Task {
+            let ea = EALibrary.shared
+            await ea.refreshLibrary(interactive: true)
+            for record in ea.installed.values where record.supportsOfflinePlay {
+                await ea.checkForUpdate(record.offerID)
+            }
+        }
     }
 
     /// Hook in libraryAppeared(): the list is read if it is stale, downloads continue after a session.
@@ -190,6 +198,9 @@ extension BCDLiveStore {
     func eaNote(_ id: String) -> String? {
         guard EALibrary.enabled, let game = Self.eaGame(id), EALibrary.shared.installed[game] != nil else { return nil }
         let signedIn = EALibrary.shared.signedIn
+        if EALibrary.shared.installed[game]?.supportsOfflinePlay == true && signedIn {
+            return "Play offline uses the licence already on this device. The game may still ask for online activation."
+        }
         return (signedIn ? "" : "Sign in to EA in Settings › Accounts to play or update this game: an EA game needs the sign-in to start. ")
             + "BCD starts the game the way the EA app would: it fetches the game's license for your account and stands in for the EA app's local service while the game runs. There is no EA app here, so friends, the overlay and cloud saves are not available."
     }
@@ -224,6 +235,7 @@ extension BCDLiveStore {
     func eaOpened(_ id: String) {
         guard EALibrary.enabled, let game = Self.eaGame(id) else { return }
         let ea = EALibrary.shared
+        if ea.installed[game]?.supportsOfflinePlay == true { return }
         if ea.installed[game] != nil { Task { await ea.checkForUpdate(game) } } else { Task { await ea.loadSize(game) } }
     }
 

@@ -1,0 +1,37 @@
+name: Test the 64-bit H.264 decoder
+on:
+  push:
+    branches: [codex/mk11-aac]
+    paths: ['tests/media/h264/**', '.github/workflows/test-h264.yml']
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/media/h264
+          persist-credentials: false
+      - name: Compile x64 probe with the Windows SDK
+        working-directory: tests/media/h264
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          cl /nologo /EHsc /O2 /MT probe.cpp /Fe:H264Probe.exe ole32.lib mfplat.lib mfuuid.lib
+      - name: Run the decoder against the reference frames
+        working-directory: tests/media/h264
+        run: |
+          .\H264Probe.exe
+          $status = $LASTEXITCODE
+          Get-Content result.txt
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h264-probe
+          path: |
+            tests/media/h264/H264Probe.exe
+            tests/media/h264/clip.264
+            tests/media/h264/frames.txt
+            tests/media/h264/result.txt

@@ -31,6 +31,7 @@ enum EAAPIError: LocalizedError, Equatable {
     case signedOut
     case http(Int)
     case graphQL(String)
+    case offlineUnavailable
     case invalid(String)
     case noBuild
     case noLauncher
@@ -38,6 +39,7 @@ enum EAAPIError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .offlineUnavailable: return "Online sign-in or activation is required. Choose Play when you want to connect to EA."
         case .signedOut: return "Sign in to EA to continue."
         case .http(let status):
             if status == 401 || status == 403 { return "EA refused the request (HTTP \(status)). Sign in again in Settings › Accounts." }
@@ -53,6 +55,7 @@ enum EAAPIError: LocalizedError, Equatable {
     /// Short and credential-free, for the log.
     var reason: String {
         switch self {
+        case .offlineUnavailable: return "offline-unavailable"
         case .signedOut: return "signed-out"
         case .http(let status): return "http-\(status)"
         case .graphQL: return "graphql"
@@ -174,8 +177,7 @@ final class EAAPI: @unchecked Sendable {
     private var codeVerifier: String?
     private let lock = NSLock()
 
-    init() {
-        let config = URLSessionConfiguration.ephemeral
+    init(configuration config: URLSessionConfiguration = .ephemeral) {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
         config.timeoutIntervalForRequest = 30
