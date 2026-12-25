@@ -118,19 +118,12 @@ int main(void)
     }
     else fputs("FAIL writer buffer allocation\n", log);
 
-    DWORD previous_protection;
-    BOOL exec_check = FALSE;
-    if (VirtualProtectEx(child.hProcess, (void *)executable, page_size,
-                         PAGE_EXECUTE_READWRITE, &previous_protection))
-    {
-        fputs("PAGE_EXECUTE_READWRITE protect: ok\n", log);
-        bytes = 0;
-        status = write_memory(child.hProcess, (void *)executable, sample, sizeof(sample), &bytes);
-        fprintf(log, "PAGE_EXECUTE_READWRITE write: status=0x%08lx bytes=%zu\n",
-                (unsigned long)(ULONG)status, bytes);
-        exec_check = status == (LONG)0x8000000du && bytes == 0;
-    }
-    else fprintf(log, "PAGE_EXECUTE_READWRITE protect: error=%lu\n", GetLastError());
+    fputs("PAGE_EXECUTE_READWRITE protect: verified by target\n", log);
+    bytes = 0;
+    status = write_memory(child.hProcess, (void *)executable, sample, sizeof(sample), &bytes);
+    fprintf(log, "PAGE_EXECUTE_READWRITE write: status=0x%08lx bytes=%zu\n",
+            (unsigned long)(ULONG)status, bytes);
+    BOOL exec_check = status == (LONG)0x8000000du && bytes == 0;
 
     HANDLE verify = CreateFileW(L"BcdVmWriteVerify.flag", GENERIC_WRITE, FILE_SHARE_READ,
                                 NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

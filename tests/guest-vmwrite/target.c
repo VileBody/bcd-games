@@ -20,6 +20,13 @@ int main(void)
     if (!VirtualProtect((void *)(buffer + page_size), page_size, PAGE_READONLY, &previous))
         return 21;
 
+    /* The child owns the data buffer and sets its protection before publishing it. */
+    if (!VirtualProtect((void *)executable, page_size, PAGE_EXECUTE_READWRITE, &previous))
+        return 28;
+    MEMORY_BASIC_INFORMATION mapping;
+    if (!VirtualQuery((const void *)executable, &mapping, sizeof(mapping)) ||
+        mapping.Protect != PAGE_EXECUTE_READWRITE) return 26;
+
     /* All files used by the pair are in the test directory. */
     const uintptr_t ready_values[] = {(uintptr_t)buffer, (uintptr_t)page_size, (uintptr_t)executable};
     FILE *ready = fopen("BcdVmWriteReady.bin", "wb");
@@ -38,7 +45,6 @@ int main(void)
         if (buffer[index] != (unsigned char)(0x4b + index)) return 23;
     for (SIZE_T index = 8; index < 2 * page_size; ++index)
         if (buffer[index] != 0x11) return 24;
-    MEMORY_BASIC_INFORMATION mapping;
     if (!VirtualQuery((const void *)executable, &mapping, sizeof(mapping)) ||
         mapping.Protect != PAGE_EXECUTE_READWRITE) return 26;
     for (SIZE_T index = 0; index < page_size; ++index)
