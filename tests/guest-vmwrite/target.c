@@ -1,0 +1,31 @@
+#include <windows.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    SIZE_T page_size = info.dwPageSize;
+    volatile unsigned char *buffer = VirtualAlloc(NULL, 2 * page_size,
+                                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buffer) return 20;
+    memset((void *)buffer, 0x11, 2 * page_size);
+
+    DWORD previous;
+    if (!VirtualProtect((void *)(buffer + page_size), page_size, PAGE_READONLY, &previous))
+        return 21;
+
+    /* Only the parent gets the address, through the inherited pipe. */
+    printf("%" PRIxPTR " %zu\n", (uintptr_t)buffer, page_size);
+    fflush(stdout);
+    if (getchar() != 'v') return 22;
+
+    for (SIZE_T index = 0; index < 8; ++index)
+        if (buffer[index] != (unsigned char)(0x4b + index)) return 23;
+    for (SIZE_T index = 8; index < 2 * page_size; ++index)
+        if (buffer[index] != 0x11) return 24;
+    return 0;
+}

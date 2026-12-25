@@ -62,6 +62,18 @@ compile_one() {
     fi
 }
 
+if [ "${1:-}" = "virtual" ]; then
+    test -s "$APP_LIB"
+    compile_one "$BUILD_DIR/virtual_ios.c" "virtual"
+    test "$FAILED" = 0
+    test -s "$OBJ_DIR/virtual.o"
+    cp "$APP_LIB" "$OBJ_DIR/libntdll_unix.a"
+    ar t "$OBJ_DIR/libntdll_unix.a" | grep -Fx virtual.o > /dev/null
+    ar rcs "$OBJ_DIR/libntdll_unix.a" "$OBJ_DIR/virtual.o"
+    cp "$OBJ_DIR/libntdll_unix.a" "$APP_LIB"
+    exit 0
+fi
+
 # iOS-Madeira 2026-07-05 (Steam S0): compile a DLL's unix side into
 # libntdll_unix.a. Args: src, obj-name, funcs-prefix, extra flags...
 # The __wine_unix_call_funcs tables are renamed per-lib (they'd collide

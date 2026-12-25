@@ -8990,6 +8990,7 @@ struct file_view
     unsigned int  ios_flags;     /* IOS_VIEW_* */
     void         *ios_owner;     /* round 631 (R4 S1): PEB of the pseudo-process whose thread made the view (NULL: boot or not
                                   * known); kept through splits. Read only by ios_sc_tbl_reap. */
+    ULONG         ios_owner_pid;
 };
 #define IOS_VIEW_QUARANTINED 0x4   /* a dead thread's stack held by the stack quarantine */
 #define IOS_VIEW_WOW_CPU     0x8   /* madeira-bcd [wow-cpu-pool]: the WoW64 CPU module (xtajit.dll) */
@@ -16788,7 +16789,11 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->size    = size;
     view->protect = vprot;
     view->ios_flags = 0;
-    view->ios_owner = ios_jit_current_peb();   /* round 631 (R4 S1) */
+    {
+        const TEB *teb = ios_jit_current_teb();
+        view->ios_owner = teb ? teb->Peb : NULL;
+        view->ios_owner_pid = teb ? HandleToULong( teb->ClientId.UniqueProcess ) : 0;
+    }
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
     set_page_vprot( base, size, vprot );
 
@@ -28310,7 +28315,8 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
         new_view->protect = view->protect;
         new_view->ios_flags = view->ios_flags;
-        new_view->ios_owner = view->ios_owner;   /* round 631 (R4 S1) */
+        new_view->ios_owner = view->ios_owner;
+        new_view->ios_owner_pid = view->ios_owner_pid;
 
         unregister_view( view );
         view->size = base - (char *)view->base;
@@ -34432,16 +34438,59 @@ static int ios_self_write_private_enabled(void)
 }
 
 /* virtual_mutex held. A complete private allocation, never a section, placeholder, system or unknown-owner view. */
-static int ios_self_write_private_view( const char *addr, SIZE_T size )
+static struct file_view *ios_owned_private_write_view( const char *addr, SIZE_T size, const void *owner )
 {
-    const void *owner = ios_jit_current_peb();
     struct file_view *view;
 
-    if (!owner || !size || size > ~(ULONG_PTR)0 - (ULONG_PTR)addr) return 0;
+    if (!owner || !size || size > ~(ULONG_PTR)0 - (ULONG_PTR)addr) return NULL;
     view = find_view( addr, size );
-    return view && view->ios_owner == owner && is_view_valloc( view ) &&
-           !(view->protect & (SEC_IMAGE | VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER)) &&
-           !(view->ios_flags & IOS_VIEW_QUARANTINED);
+    if (!view || view->ios_owner != owner || !is_view_valloc( view ) ||
+        (view->protect & (SEC_IMAGE | VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER)) ||
+        (view->ios_flags & IOS_VIEW_QUARANTINED)) return NULL;
+    return view;
+}
+
+static int ios_self_write_private_view( const char *addr, SIZE_T size )
+{
+    return ios_owned_private_write_view( addr, size, ios_jit_current_peb() ) != NULL;
+}
+
+/* Only called by the local wineserver after PROCESS_VM_WRITE was granted for the live target.
+ * A guest can name a host address through the API. Check its Wine ownership and page access
+ * under the same lock that guards view removal and reuse. Never change host page protections.
+ * The server must not wait for virtual_mutex: a guest can hold it during a server request. */
+unsigned int ios_write_guest_process_memory( unsigned int target_pid, const void *target_peb, char *addr,
+                                             const void *buffer, data_size_t size )
+{
+    const BYTE required = VPROT_COMMITTED | VPROT_WRITE;
+    const BYTE forbidden = VPROT_GUARD | VPROT_EXEC | VPROT_WRITEWATCH;
+    struct file_view *view;
+    unsigned int status = STATUS_ACCESS_DENIED;
+    ULONG_PTR first = (ULONG_PTR)addr, page, end;
+
+    if (!target_pid || !size || size > ~(ULONG_PTR)0 - first) return status;
+    end = first + size;
+    if (ios_fex_arena_base_unix && first < ios_fex_arena_end_unix && end > ios_fex_arena_base_unix)
+        return status;
+
+    if (pthread_mutex_trylock( &virtual_mutex )) return STATUS_RETRY;
+    view = ios_owned_private_write_view( addr, size, target_peb );
+    if (!view || view->ios_owner_pid != target_pid) goto done;
+
+    status = STATUS_PARTIAL_COPY;
+    for (page = first & ~page_mask;; page += page_mask + 1)
+    {
+        BYTE vprot = get_page_vprot( (const void *)page );
+        if ((vprot & required) != required || (vprot & forbidden)) goto done;
+        if (end - page <= page_mask + 1) break;
+    }
+
+    if (!mach_vm_write( mach_task_self(), first, (vm_offset_t)buffer, size ))
+        status = STATUS_SUCCESS;
+
+done:
+    pthread_mutex_unlock( &virtual_mutex );
+    return status;
 }
 
 static SIZE_T ios_self_write( char *dst, const char *src, SIZE_T size, unsigned *paths, BOOL private_view )
@@ -45444,15 +45493,34 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
 
     if (virtual_check_buffer_for_read( buffer, size ))
     {
-        SERVER_START_REQ( write_process_memory )
+        SIZE_T written;
+#ifdef WINE_IOS
+        unsigned int retries = 15;
+#endif
+        do
         {
-            req->handle     = wine_server_obj_handle( process );
-            req->addr       = wine_server_client_ptr( addr );
-            wine_server_add_data( req, buffer, size );
-            status = wine_server_call( req );
-            size = reply->written;
-        }
-        SERVER_END_REQ;
+            SERVER_START_REQ( write_process_memory )
+            {
+                req->handle     = wine_server_obj_handle( process );
+                req->addr       = wine_server_client_ptr( addr );
+                wine_server_add_data( req, buffer, size );
+                status = wine_server_call( req );
+                written = reply->written;
+            }
+            SERVER_END_REQ;
+#ifdef WINE_IOS
+            if (status == (unsigned int)STATUS_RETRY && retries)
+            {
+                struct timespec delay = { 0, 1000000 };
+                retries--;
+                nanosleep( &delay, NULL );
+                continue;
+            }
+            if (status == (unsigned int)STATUS_RETRY) status = STATUS_ACCESS_DENIED;
+#endif
+            break;
+        } while (1);
+        size = written;
     }
     else
     {

@@ -1,8 +1,8 @@
-name: Build the Far Cry 5 Wine write diagnostic
+name: Build BCD guest memory write test
 on:
   push:
     branches:
-      - codex/farcry5-vmwrite-trace
+      - codex/bcd-guest-memory-write
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,6 +18,9 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
+
+    - name: Test Wine guest memory access rules
+      run: python3 tests/host/check-self-write.py
 
     - name: Check out the pinned runtime sources
       run: bash tools/checkout-bcd1000-dependencies.sh wine FEX dxmt
@@ -156,13 +159,15 @@ jobs:
           ditto "$base/$name" "app/Madeira/$name"
         done
 
-    - name: Compile only the traced wineserver module
+    - name: Compile the Wine memory implementation and request handler
       shell: bash
       run: |
         set -euo pipefail
         python3 tools/patch-fc5-vmwrite-trace.py wine/server/process.c
+        bash build/ntdll-unix/build.sh virtual
         bash build/wineserver/build.sh process
-        grep -aFq 'MADEIRA_FC5_VMWRITE_TRACE' app/Madeira/libwineserver.a
+        xcrun nm -gU app/Madeira/libntdll_unix.a | grep ' _ios_write_guest_process_memory$' > /dev/null
+        grep -aFq 'MADEIRA_GUEST_VM_WRITE' app/Madeira/libwineserver.a
         bash build/stage-licenses.sh
 
     - name: StikJIT interface for the runner's Swift
@@ -266,8 +271,8 @@ jobs:
             cp "$built/$name" "$app/$name"
           fi
         done
-        if ! grep -aFq 'MADEIRA_FC5_VMWRITE_TRACE' "$app/Madeira"; then
-          grep -aFq 'MADEIRA_FC5_VMWRITE_TRACE' "$app/Madeira.debug.dylib"
+        if ! grep -aFq 'MADEIRA_GUEST_VM_WRITE' "$app/Madeira"; then
+          grep -aFq 'MADEIRA_GUEST_VM_WRITE' "$app/Madeira.debug.dylib"
         fi
         /usr/libexec/PlistBuddy -c "Set :MadeiraCommit $GITHUB_SHA" "$app/Info.plist"
         /usr/libexec/PlistBuddy -c "Set :MadeiraBuilt $(date -u +%Y-%m-%dT%H:%M:%SZ)" "$app/Info.plist"
@@ -285,14 +290,14 @@ jobs:
         PY2
 
         mkdir -p output
-        ipa="$GITHUB_WORKSPACE/output/BCD-FarCry5-VMWrite-Trace.ipa"
+        ipa="$GITHUB_WORKSPACE/output/BCD-Guest-VMWrite-Test.ipa"
         (cd "$staging" && ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent Payload "$ipa")
         python3 tools/verify-fc5-vmwrite-ipa.py "$RUNNER_TEMP/base.ipa" "$ipa" "$GITHUB_SHA"
-        (cd output && shasum -a 256 BCD-FarCry5-VMWrite-Trace.ipa > BCD-FarCry5-VMWrite-Trace.ipa.sha256)
+        (cd output && shasum -a 256 BCD-Guest-VMWrite-Test.ipa > BCD-Guest-VMWrite-Test.ipa.sha256)
 
     - uses: actions/upload-artifact@v4
       with:
-        name: BCD-FarCry5-VMWrite-Trace
+        name: BCD-Guest-VMWrite-Test
         path: output/
         retention-days: 7
         compression-level: 0

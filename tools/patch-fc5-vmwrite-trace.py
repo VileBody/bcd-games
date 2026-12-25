@@ -40,7 +40,7 @@ static int vmwrite_trace_image_is( const struct process *process, const char *na
     return 1;
 }
 
-static void vmwrite_trace( const struct process *target, data_size_t written, int attempted )
+static void vmwrite_trace( const struct process *target, data_size_t written, int attempted, int guest_view )
 {
     const char *flag = getenv( "MADEIRA_FC5_VMWRITE_TRACE" );
     const struct process *source = current->process;
@@ -56,7 +56,7 @@ static void vmwrite_trace( const struct process *target, data_size_t written, in
     status = get_error();
     /* mach_ios.c resolves the target task port from trace_data and returns
      * STATUS_ACCESS_DENIED before attempting a Mach write when it is absent. */
-    stage = !target ? "handle" : attempted && !target->trace_data &&
+    stage = !target ? "handle" : guest_view ? "guest-view" : attempted && !target->trace_data &&
             status == STATUS_ACCESS_DENIED ? "task-port" : "server";
     fprintf( stderr, "[NtWriteVirtualMemory/%s] writer=%s:%04x target=%s:%04x status=0x%08x written=%u\n",
              stage, writer, (unsigned int)source->id, target ? "FarCry5.exe" : "unknown",
@@ -73,14 +73,32 @@ DECL_HANDLER(write_process_memory)
     {
         data_size_t len = get_req_data_size();
         reply->written = 0;
+#ifdef WINE_IOS
+        const char *enabled = getenv( "MADEIRA_GUEST_VM_WRITE" );
+        int guest_view = len && enabled && !strcmp( enabled, "1" ) && process != current->process &&
+                         !process->trace_data && process->unix_pid == getpid() && current->process->unix_pid == getpid();
+        if (guest_view)
+        {
+            extern unsigned int ios_write_guest_process_memory( unsigned int, const void *, char *, const void *, data_size_t );
+            unsigned int status = STATUS_ACCESS_DENIED;
+
+            if (process->running_threads && is_process_init_done( process ) && process->peb &&
+                (uintptr_t)req->addr == req->addr)
+                status = ios_write_guest_process_memory( process->id, (const void *)(uintptr_t)process->peb,
+                                                         (char *)(uintptr_t)req->addr, get_req_data(), len );
+            set_error( status );
+            if (!status) reply->written = len;
+        }
+        else
+#endif
         if (len) write_process_memory( process, req->addr, len, get_req_data(), &reply->written );
 #ifdef WINE_IOS
-        vmwrite_trace( process, reply->written, !!len );
+        vmwrite_trace( process, reply->written, !!len, guest_view );
 #endif
         release_object( process );
     }
 #ifdef WINE_IOS
-    else vmwrite_trace( NULL, 0, 0 );
+    else vmwrite_trace( NULL, 0, 0, 0 );
 #endif
 }
 """

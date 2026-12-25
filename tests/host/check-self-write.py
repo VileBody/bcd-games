@@ -74,7 +74,9 @@ CUT = "\n".join(vprot + [
     cut(src, "static int ios_self_write_enabled(void)"),
     cut(src, "static void ios_self_write_note_protect( const char *base, SIZE_T size, ULONG prot )"),
     cut(src, "static int ios_self_write_private_enabled(void)"),
+    cut(src, "static struct file_view *ios_owned_private_write_view("),
     cut(src, "static int ios_self_write_private_view( const char *addr, SIZE_T size )"),
+    cut(src, "unsigned int ios_write_guest_process_memory("),
     cut(src, "static SIZE_T ios_self_write( char *dst, const char *src, SIZE_T size, unsigned *paths, BOOL private_view )"),
     cut(src, "static void ios_self_write_log( const char *dst, SIZE_T size, SIZE_T done, unsigned paths )"),
     cut(src, "static int ios_self_write_in_reach( const char *addr, SIZE_T size )"),
@@ -94,10 +96,11 @@ HEAD = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <unistd.h>
 typedef unsigned char BYTE; typedef int BOOL; typedef size_t SIZE_T; typedef uint32_t ULONG; typedef uintptr_t ULONG_PTR, UINT_PTR;
-typedef int32_t NTSTATUS; typedef void *HANDLE; typedef struct { int unused; } PEB;
+typedef int32_t NTSTATUS; typedef void *HANDLE; typedef uint32_t data_size_t; typedef struct { int unused; } PEB;
 typedef int kern_return_t; typedef unsigned mach_port_t; typedef uint64_t mach_vm_address_t, mach_vm_size_t; typedef uintptr_t vm_offset_t;
 enum { FALSE, TRUE, PAGE_READONLY = 2, PAGE_READWRITE = 4, PAGE_WRITECOPY = 8, PAGE_EXECUTE_READ = 0x20, PAGE_EXECUTE_READWRITE = 0x40,
        PAGE_EXECUTE_WRITECOPY = 0x80, SEC_IMAGE = 0x1000000, SEC_FILE = 0x800000,
@@ -105,6 +108,7 @@ enum { FALSE, TRUE, PAGE_READONLY = 2, PAGE_READWRITE = 4, PAGE_WRITECOPY = 8, P
 #define WINAPI
 #define STATUS_SUCCESS ((NTSTATUS)0)
 #define STATUS_PARTIAL_COPY ((NTSTATUS)0x8000000D)
+#define STATUS_RETRY ((NTSTATUS)0xC000022D)
 #define STATUS_ACCESS_DENIED ((NTSTATUS)0xC0000022)
 #define STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xC00000E8)
 #define min(a,b) ((a) < (b) ? (a) : (b))
@@ -164,7 +168,7 @@ static ULONG_PTR ios_wow_base( void ) { return wow32 ? (ULONG_PTR)G : 0; }
 static int ios_wow_in_window( const void *a ) { return wow32 && (const char *)a >= G && (const char *)a < G + 48 * PG; }
 static struct { ULONG_PTR base; } ios_wow_windows[2], ios_wow_placeholders[2];
 static unsigned ios_wow_window_count, ios_wow_placeholder_count;
-struct file_view { void *base; size_t size; unsigned protect, ios_flags; void *ios_owner; };
+struct file_view { void *base; size_t size; unsigned protect, ios_flags; void *ios_owner; ULONG ios_owner_pid; };
 static struct file_view *find_view( const void *a, size_t n )
 {
     static struct file_view v;
@@ -173,12 +177,27 @@ static struct file_view *find_view( const void *a, size_t n )
     v.size = view_kind == 2 ? private_count * PG : NPAGES * PG;
     v.protect = view_kind == 2 ? private_protect : view_kind ? 0 : SEC_IMAGE;
     v.ios_owner = view_kind == 2 ? private_owner : NULL;
+    v.ios_owner_pid = 0x31;
     v.ios_flags = view_kind == 2 ? private_flags : 0;
     return (ULONG_PTR)a >= (ULONG_PTR)v.base && n <= ~(ULONG_PTR)0 - (ULONG_PTR)a &&
            (ULONG_PTR)a + n <= (ULONG_PTR)v.base + v.size ? &v : NULL;
 }
 static PEB pebs[2], *ios_session_peb __attribute__((unused)) = &pebs[0]; static void *cur_peb = &pebs[0];
 static void *ios_jit_current_peb( void ) { return cur_peb; }
+static ULONG_PTR ios_fex_arena_base_unix, ios_fex_arena_end_unix;
+static int try_virtual_lock(pthread_mutex_t *mutex)
+{
+    int ret = pthread_mutex_trylock(mutex);
+    if (!ret && mutex == &virtual_mutex) depth++;
+    return ret;
+}
+static int unlock_virtual(pthread_mutex_t *mutex)
+{
+    if (mutex == &virtual_mutex) depth--;
+    return pthread_mutex_unlock(mutex);
+}
+#define pthread_mutex_trylock try_virtual_lock
+#define pthread_mutex_unlock unlock_virtual
 #define wine_server_obj_handle(h) ((unsigned)(ULONG_PTR)(h))
 #define wine_server_client_ptr(p) ((uint64_t)(ULONG_PTR)(p))
 #define wine_server_add_data(r,b,n) ((void)(b), srv_size = (n))
@@ -415,6 +434,46 @@ static void test_log( void )   /* a fresh process: the log's counters start at 0
     for (i = 0; i < 20; i++) nw( P(10), 4 );                                     /* stopped at once: noted while room */
 }
 
+static void test_guest_write( void )
+{
+    sigset_t sigset;
+    reset();
+    view_kind = 2;
+    private_first = 4;
+    private_count = 2;
+    private_protect = private_flags = 0;
+    private_owner = &pebs[1];
+    layout( 4, 1, RW );
+    layout( 5, 1, RO );
+
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == STATUS_SUCCESS );
+    T( !memcmp( P(4), data, 8 ) );
+    T( ios_write_guest_process_memory( 0x30, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( ios_write_guest_process_memory( 0x31, &pebs[0], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(3), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(5), data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    char tail = P(5)[-1];
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(5) - 1, data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    T( P(5)[-1] == tail );
+    layout( 4, 1, RW | VPROT_GUARD );
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    layout( 4, 1, RWX );
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    layout( 4, 1, RW );
+    private_flags = IOS_VIEW_QUARANTINED;
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    private_flags = 0;
+    ios_fex_arena_base_unix = (ULONG_PTR)P(4);
+    ios_fex_arena_end_unix = (ULONG_PTR)P(5);
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    ios_fex_arena_base_unix = ios_fex_arena_end_unix = 0;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_RETRY );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    private_owner = &pebs[0];
+    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+}
+
 int main( int argc, char **argv )
 {
     pthread_mutexattr_t attr;
@@ -434,7 +493,7 @@ int main( int argc, char **argv )
     for (i = 0; i < (int)sizeof(data); i++) data[i] = (unsigned char)(i * 7 + 3);
     setenv( "MADEIRA_SELF_WRITE", "1", 1 );   /* off by default; every test but test_switch runs with it on */
     if (argc > 1 && !strcmp( argv[1], "log" )) test_log();
-    else { test_pages(); test_record(); test_nt32(); test_switch(); test_reach64(); test_private64(); }
+    else { test_pages(); test_record(); test_nt32(); test_switch(); test_reach64(); test_private64(); test_guest_write(); }
     printf( "%s\n", fails ? "HARNESS FAILED" : "harness ok" );
     return fails != 0;
 }
@@ -455,7 +514,7 @@ if cc:
         run = lambda *args: subprocess.run([exe, *args], capture_output=True, text=True, env=env, timeout=120)
         if b.returncode == 0:
             r = run()
-            check("pages, the protect record, NtWriteVirtualMemory, owned private views and replacement before either page's store",
+            check("self-write and cross-process writes validate page access, view ownership and target identity",
                   r.returncode == 0 and r.stdout.strip().endswith("harness ok"), r.stdout + r.stderr)
             r = run("log")
             log = [l for l in r.stderr.splitlines() if l.startswith("[self-write]")]
@@ -466,8 +525,9 @@ if cc:
                   "\n".join(log) + r.stdout + r.stderr[-1500:])
             # A compiling mutant must fail an assertion, rather than merely crash or stop compiling.
             for label, old, new in (
-                ("foreign ownership", "view && view->ios_owner == owner && is_view_valloc( view ) &&",
-                 "view && is_view_valloc( view ) &&"),
+                ("foreign ownership", "!view || view->ios_owner != owner || !is_view_valloc( view )",
+                 "!view || !is_view_valloc( view )"),
+                ("process identity", "!view || view->ios_owner_pid != target_pid", "!view"),
                 ("per-page replacement", "(!private_view || ios_self_write_private_view( at, len ))",
                  "(!private_view || TRUE)"),
                 ("the private-view switch", "if (!own && ios_self_write_private_enabled() && ios_self_write_private_view( addr, size ))",
@@ -486,12 +546,12 @@ if cc:
 
 # ---------------------------------------------------------------- 2. the wiring
 nwvm = cut(src, "NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer,")
-request = ("        SERVER_START_REQ( write_process_memory )\n        {\n"
-           "            req->handle     = wine_server_obj_handle( process );\n"
-           "            req->addr       = wine_server_client_ptr( addr );\n"
-           "            wine_server_add_data( req, buffer, size );\n"
-           "            status = wine_server_call( req );\n"
-           "            size = reply->written;\n        }\n        SERVER_END_REQ;\n")
+request = ("            SERVER_START_REQ( write_process_memory )\n            {\n"
+           "                req->handle     = wine_server_obj_handle( process );\n"
+           "                req->addr       = wine_server_client_ptr( addr );\n"
+           "                wine_server_add_data( req, buffer, size );\n"
+           "                status = wine_server_call( req );\n"
+           "                written = reply->written;\n            }\n            SERVER_END_REQ;\n")
 branch = re.search(r"\n    if \(process == NtCurrentProcess\(\) && size && ios_self_write_enabled\(\) &&[^{]*\)\n    \{", nwvm)
 check("NtWriteVirtualMemory: the branch, for the pseudo-handle only, comes before the server request, which is unchanged",
       branch is not None and nwvm.count(request) == 1 and nwvm.count("ios_self_write(") == 1
