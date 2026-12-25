@@ -11,7 +11,7 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: '1'
 jobs:
   wine:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -315,7 +315,7 @@ jobs:
         done
         df -h .
   fex:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -434,7 +434,7 @@ jobs:
         done
         df -h .
   dxmt:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -709,7 +709,7 @@ jobs:
         done
         df -h .
   pairing:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -748,7 +748,7 @@ jobs:
         done
         df -h .
   archive:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
