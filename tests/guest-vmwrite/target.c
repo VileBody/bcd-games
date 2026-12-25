@@ -1,5 +1,4 @@
 #include <windows.h>
-#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,10 +17,19 @@ int main(void)
     if (!VirtualProtect((void *)(buffer + page_size), page_size, PAGE_READONLY, &previous))
         return 21;
 
-    /* Only the parent gets the address, through the inherited pipe. */
-    printf("%" PRIxPTR " %zu\n", (uintptr_t)buffer, page_size);
-    fflush(stdout);
-    if (getchar() != 'v') return 22;
+    /* All files used by the pair are in the test directory. */
+    const uintptr_t ready_values[] = {(uintptr_t)buffer, (uintptr_t)page_size};
+    FILE *ready = fopen("BcdVmWriteReady.bin", "wb");
+    if (!ready) return 22;
+    BOOL ready_written = fwrite(ready_values, sizeof(ready_values), 1, ready) == 1;
+    if (fclose(ready) != 0 || !ready_written) return 22;
+
+    ULONGLONG deadline = GetTickCount64() + 30000;
+    while (GetFileAttributesW(L"BcdVmWriteVerify.flag") == INVALID_FILE_ATTRIBUTES)
+    {
+        if (GetTickCount64() >= deadline) return 25;
+        Sleep(10);
+    }
 
     for (SIZE_T index = 0; index < 8; ++index)
         if (buffer[index] != (unsigned char)(0x4b + index)) return 23;

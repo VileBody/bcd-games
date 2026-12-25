@@ -1,29 +1,29 @@
 #include <windows.h>
-#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
 typedef LONG (WINAPI *write_virtual_memory)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
 static const LONG access_denied = (LONG)0xc0000022u;
 
-static BOOL read_address(HANDLE pipe, uintptr_t *address, SIZE_T *page_size)
+static BOOL read_address(HANDLE target, uintptr_t *address, SIZE_T *page_size)
 {
-    char line[80] = {0};
-    DWORD read;
-    SIZE_T used = 0;
     ULONGLONG deadline = GetTickCount64() + 20000;
-    while (used < sizeof(line) - 1 && GetTickCount64() < deadline)
+    while (GetTickCount64() < deadline)
     {
-        DWORD available;
-        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) return FALSE;
-        if (!available)
+        FILE *ready = fopen("BcdVmWriteReady.bin", "rb");
+        if (ready)
         {
-            Sleep(10);
-            continue;
+            uintptr_t values[2];
+            BOOL read = fread(values, sizeof(values), 1, ready) == 1;
+            fclose(ready);
+            if (read)
+            {
+                *address = values[0];
+                *page_size = values[1];
+                return TRUE;
+            }
         }
-        if (!ReadFile(pipe, line + used, 1, &read, NULL) || read != 1) return FALSE;
-        if (line[used++] == '\n') return sscanf(line, "%" SCNxPTR " %zu", address, page_size) == 2;
+        if (WaitForSingleObject(target, 10) != WAIT_TIMEOUT) return FALSE;
     }
     return FALSE;
 }
@@ -52,42 +52,28 @@ int main(void)
         return 12;
     }
 
-    SECURITY_ATTRIBUTES attrs = {sizeof(attrs), NULL, TRUE};
-    HANDLE child_output, child_stdout, child_stdin, child_input;
-    if (!CreatePipe(&child_output, &child_stdout, &attrs, 0) ||
-        !CreatePipe(&child_stdin, &child_input, &attrs, 0) ||
-        !SetHandleInformation(child_output, HANDLE_FLAG_INHERIT, 0) ||
-        !SetHandleInformation(child_input, HANDLE_FLAG_INHERIT, 0))
-    {
-        fputs("FAIL CreatePipe\n", log);
-        return 13;
-    }
-
+    DeleteFileW(L"BcdVmWriteReady.bin");
+    DeleteFileW(L"BcdVmWriteVerify.flag");
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION child = {0};
     startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = child_stdin;
-    startup.hStdOutput = child_stdout;
-    startup.hStdError = child_stdout;
-    if (!CreateProcessW(target, NULL, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+    if (!CreateProcessW(target, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, NULL, &startup, &child))
     {
         fprintf(log, "FAIL CreateProcess error=%lu\n", GetLastError());
         return 14;
     }
-    CloseHandle(child_stdin);
-    CloseHandle(child_stdout);
     CloseHandle(child.hThread);
 
     int result = 1;
     DWORD child_result;
-    DWORD signalled;
     uintptr_t address;
     SIZE_T page_size;
-    if (!read_address(child_output, &address, &page_size))
+    if (!read_address(child.hProcess, &address, &page_size))
     {
-        fputs("FAIL target did not report its buffer\n", log);
+        if (GetExitCodeProcess(child.hProcess, &child_result))
+            fprintf(log, "FAIL target did not report its buffer, exit=%lu\n", child_result);
+        else fputs("FAIL target did not report its buffer\n", log);
         goto done;
     }
 
@@ -130,8 +116,10 @@ int main(void)
     }
     else fputs("FAIL writer buffer allocation\n", log);
 
-    if (!WriteFile(child_input, "v", 1, &signalled, NULL) || signalled != 1 ||
-        WaitForSingleObject(child.hProcess, 10000) != WAIT_OBJECT_0 ||
+    HANDLE verify = CreateFileW(L"BcdVmWriteVerify.flag", GENERIC_WRITE, FILE_SHARE_READ,
+                                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (verify != INVALID_HANDLE_VALUE) CloseHandle(verify);
+    if (verify == INVALID_HANDLE_VALUE || WaitForSingleObject(child.hProcess, 10000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(child.hProcess, &child_result))
     {
         fputs("FAIL target verification timed out\n", log);
@@ -140,10 +128,10 @@ int main(void)
     fprintf(log, "target verification: exit=%lu\n", child_result);
     result = !(writable && rights && protected && foreign && child_result == 0);
 done:
-    CloseHandle(child_input);
-    CloseHandle(child_output);
     if (WaitForSingleObject(child.hProcess, 1000) == WAIT_TIMEOUT) TerminateProcess(child.hProcess, 25);
     CloseHandle(child.hProcess);
+    DeleteFileW(L"BcdVmWriteReady.bin");
+    DeleteFileW(L"BcdVmWriteVerify.flag");
     fprintf(log, "%s\n", result ? "FAIL" : "PASS");
     fclose(log);
     return result;
