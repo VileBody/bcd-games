@@ -28,11 +28,22 @@ jobs:
       run: |
         brew install bison
         echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-    - name: Install llvm (need lld/llvm-dlltool for aarch64-windows PE cross target)
+    - name: Use preinstalled LLVM 20 and the matching LLD bottle
+      shell: bash
       run: |
-        brew install llvm lld
-        echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-        echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+        set -euo pipefail
+        llvm="$(brew --prefix llvm@20)/bin"
+        lld="$(brew --prefix lld@20)/bin"
+        test -x "$llvm/llvm-dlltool"
+        "$llvm/clang" --version
+        if [[ ! -x "$lld/lld-link" ]]; then
+          brew fetch --bottle-tag=sonoma lld@20
+          bottle="$(brew --cache --bottle-tag=sonoma lld@20)"
+          test -s "$bottle"
+          brew install --ignore-dependencies "$bottle"
+        fi
+        "$lld/lld-link" --version
+        printf '%s\n' "$llvm" "$lld" >> "$GITHUB_PATH"
     - name: Work around wine's uncommitted arm64ec_x64_export_iat.c
       shell: bash
       run: |
@@ -314,439 +325,6 @@ jobs:
           grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
         done
         df -h .
-  fex:
-    runs-on: macos-26-intel
-    timeout-minutes: 360
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - name: Check the iPad SDK
-      shell: bash
-      run: |
-        xcodebuild -version
-        xcrun --sdk iphoneos --show-sdk-version
-    - name: Check out the release's pinned dependencies
-      run: bash tools/checkout-bcd1000-dependencies.sh FEX
-    - name: Patch FEX IOS_RPM_GUARD for the system-allocator branch
-      shell: bash
-      run: |
-        python3 - FEX/FEXCore/Source/Utils/AllocatorHooks.cpp <<'PYEOF'
-        import sys
-        p = sys.argv[1]
-        s = open(p).read()
-        guard = "#ifndef IOS_RPM_GUARD\n#define IOS_RPM_GUARD() ((void)0)\n#endif\n"
-        anchor = "size_t malloc_usable_size(void* ptr) {\n  IOS_RPM_GUARD();"
-        if guard in s:
-            print("AllocatorHooks.cpp: already patched")
-        elif s.count(anchor) >= 1:
-            # Twice: the allocator and system-allocator branches. In the first
-            # the macro already exists, so the #ifndef is inert there.
-            open(p, "w").write(s.replace(anchor, guard + anchor))
-            print("AllocatorHooks.cpp: IOS_RPM_GUARD fallback added")
-        elif "IOS_RPM_GUARD" not in s:
-            print("AllocatorHooks.cpp: no IOS_RPM_GUARD any more -- step can go")
-        else:
-            print("::error::AllocatorHooks.cpp anchor moved -- review this step")
-            sys.exit(1)
-        PYEOF
-    - name: Guard FEX diagnostic probes for the iOS static-lib target
-      run: python3 tools/patch-fex-ios-probes.py
-    - name: Build FEX for iOS
-      continue-on-error: true
-      shell: bash
-      run: |
-        # Apple builds skip Source/ (Linux-only tools) via `if (NOT APPLE)`,
-        # so only the libraries Xcode links get built.
-        # CMAKE_SYSTEM_NAME=iOS puts CMake in cross mode, where it does not
-        # infer CMAKE_SYSTEM_PROCESSOR -- FEX's CMakeLists.txt:89 then does
-        # string(TOLOWER) on an empty value and aborts with "Unsupported
-        # processor type ." Its regex accepts ^aarch64.
-        cmake -S FEX -B FEX/build-ios -G Ninja \
-          -DCMAKE_SYSTEM_NAME=iOS \
-          -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-          -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
-          -DCMAKE_OSX_ARCHITECTURES=arm64 \
-          -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DCMAKE_MACOSX_BUNDLE=OFF \
-          -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DBUILD_THUNKS=OFF \
-          -DENABLE_LTO=OFF -DENABLE_CCACHE=OFF \
-          -DTUNE_CPU=generic -DTUNE_ARCH=generic \
-          -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON \
-          > "$GITHUB_WORKSPACE/fex-cfg.log" 2>&1
-        # Explicit targets: `all` would also build FEXCore_shared, which we
-        # don't link and which needs dylib settings iOS won't give us.
-        cmake --build FEX/build-ios -j"$(sysctl -n hw.ncpu)" \
-          --target FEXCore FEXCore_Base JemallocLibs \
-                   cephes_128bit softfloat_3e fmt xxhash \
-          -- -k 0 > "$GITHUB_WORKSPACE/fex-build.log" 2>&1
-    - name: Verify FEX iOS archives
-      continue-on-error: true
-      shell: bash
-      run: |
-        set +e
-        OK=1
-        for a in FEXCore/Source/libFEXCore.a FEXCore/Source/libFEXCore_Base.a \
-                 FEXCore/Source/libJemallocLibs.a External/cephes/libcephes_128bit.a \
-                 External/fmt/libfmt.a External/SoftFloat-3e/libsoftfloat_3e.a \
-                 External/xxhash/cmake_unofficial/libxxhash.a; do
-          if [ -f "FEX/build-ios/$a" ]; then
-            echo "  OK   $a ($(wc -c < "FEX/build-ios/$a" | tr -d ' ') bytes)"
-          else
-            echo "  MISS $a"; OK=0
-          fi
-        done
-        if [ "$OK" -eq 0 ]; then
-          for L in fex-cfg fex-build; do
-            if [ -f "$L.log" ]; then
-              # Compiler errors beat a blind tail: the real cause is usually
-              # hundreds of lines above the end of a ninja log.
-              E=$(grep -E "error:|CMake Error" "$L.log" | head -40)
-              [ -n "$E" ] || E=$(tail -n 40 "$L.log")
-              echo "::error::$L.log :: $(printf '%s' "$E" | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")"
-            else
-              echo "::error::$L.log MISSING"
-            fi
-          done
-          exit 1
-        fi
-        echo "::notice::all 7 FEX archives present"
-    - name: Collect fex-libs
-      shell: bash
-      run: |
-        find FEX/build-ios -type f \( -name '*.a' -o -name '*.inc' -o -name '*.inl' -o -name '*.h' -o -name '*.hpp' \) > "$RUNNER_TEMP/fex-inputs"
-        tar -czf "$RUNNER_TEMP/fex-libs.tgz" -T "$RUNNER_TEMP/fex-inputs"
-    - uses: actions/upload-artifact@v4
-      with:
-        name: fex-libs
-        path: ${{ runner.temp }}/fex-libs.tgz
-        retention-days: 1
-        compression-level: 0
-        if-no-files-found: error
-    - name: Show compiler failures
-      if: failure()
-      shell: bash
-      run: |
-        for f in *.log; do
-          [ -f "$f" ] || continue
-          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
-        done
-        df -h .
-  dxmt:
-    runs-on: macos-26-intel
-    timeout-minutes: 360
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - name: Check the iPad SDK
-      shell: bash
-      run: |
-        xcodebuild -version
-        xcrun --sdk iphoneos --show-sdk-version
-    - name: Check out the release's pinned dependencies
-      run: bash tools/checkout-bcd1000-dependencies.sh dxmt wine
-    - name: Fetch and verify the release Metal Shader Converter
-      shell: bash
-      run: |
-        set -euo pipefail
-        lib=app/Madeira/d3d12/libmetalirconverter.dylib
-        curl --fail --location --retry 4 -o "$lib" https://raw.githubusercontent.com/willfaust/Madeira/8a8cabebe5fdf159af0a4c69fcff85b3b1fc4e05/app/Madeira/d3d12/libmetalirconverter.dylib
-        echo "073f903be98e973ff38f4d79f2c48d61ef938754a77b1caedda79c9f05a068c2  $lib" | shasum -a 256 -c -
-    - name: Locate Metal Shader Converter headers
-      shell: bash
-      run: |
-        INC="$GITHUB_WORKSPACE/madeira-d3d12/third_party/metal-shader-converter/include"
-        if ! bash -c 'source build/madeira-d3d12/deps.sh'; then
-          echo "::error::the vendored Metal Shader Converter does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
-          exit 1
-        fi
-        echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
-        V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
-        echo "::notice::Metal Shader Converter $V from the repository: headers vendored, iOS library tracked"
-    - name: Ensure Metal compiler
-      shell: bash
-      run: |
-        xcodebuild -version
-        if xcrun -sdk macosx metal --version 2>&1 | head -3; then
-          echo "::notice::metal compiler already present"
-        else
-          echo "metal missing -- attempting download"
-          xcodebuild -downloadComponent MetalToolchain \
-            || echo "::warning::-downloadComponent unsupported on this Xcode"
-        fi
-    - name: Use public Metal atomics when the compiler needs them (Xcode 27)
-      run: |
-        python3 tools/patch-dxmt-metal-atomics.py --if-needed
-        python3 tests/host/check-dxmt-metal-atomics.py --require-metal
-    - name: Generate DXMT shader headers
-      shell: bash
-      run: |
-        SHADERS="$GITHUB_WORKSPACE/dxmt/src/airconv/shaders"
-        OUT="$GITHUB_WORKSPACE/build/dxmt-ios/shader-headers"
-        mkdir -p "$OUT"
-        cd "$OUT"
-        for s in air_msad air_samplepos air_tessellation; do
-          xcrun -sdk macosx metal -o "$s.air" -c "$SHADERS/$s.metal" \
-            -std=metal3.1 --target=air64-apple-macos14.0
-          # meson passes `xxd -n <basename>`; that flag is not in every xxd,
-          # so rename the symbols instead (air_msad_air -> air_msad).
-          xxd -i "$s.air" | sed "s/${s}_air/${s}/g" > "$s.h"
-        done
-        ls -la
-    - name: Apply the release source patches
-      shell: bash
-      run: |
-        python3 tools/patch-dxmt-frame-limits.py
-        python3 tools/patch-dxmt-framegen.py
-        python3 tools/patch-dxmt-gpu-fault-info.py
-        python3 tools/patch-dxmt-b2t-aspect.py
-        python3 tools/patch-dxmt-dxil-tess.py
-        python3 tools/patch-dxmt-cb-short.py
-        python3 tools/patch-dxmt-idx-align.py
-        python3 tools/patch-dxmt-vfetch-bounds.py
-        python3 tools/patch-dxmt-vb-align.py
-        python3 tools/patch-dxmt-context-state-swap.py
-        python3 tools/patch-dxmt-copy-structure-count.py
-        python3 tools/patch-dxmt-buffer-rtv.py
-        python3 tools/patch-dxmt-srv-getdesc-mips.py
-        python3 tools/patch-dxmt-gsts-marshal.py
-        python3 tools/patch-dxmt-d3d9-custom-driver.py
-        python3 tools/patch-dxmt-layer-format.py
-        python3 tools/patch-dxmt-wsi-tiny-fullscreen.py
-        python3 tools/patch-dxmt-fullscreen-extent.py
-        python3 tools/patch-dxmt-d9-ib-range.py
-        python3 tools/patch-dxmt-d9-vb-range.py
-        python3 tools/patch-dxmt-d3d9-query-park.py
-        python3 tools/patch-dxmt-d9-texfmt-log.py
-        python3 tools/patch-dxmt-d9-query-stuck.py
-        python3 tools/patch-dxmt-d11-query-stuck.py
-        python3 tools/patch-dxmt-d11-query-park.py
-        python3 tools/patch-dxmt-d9-sm3-vs-interface.py
-        python3 tools/patch-dxmt-d9-lock-stats.py
-        python3 tools/patch-dxmt-tess-pso-failed.py
-        python3 tools/patch-dxmt-d11-graphics-pso-failed.py
-        python3 tools/patch-dxmt-update-subresource-staging.py
-        python3 tools/patch-dxmt-d11-swapchain-rotation.py
-        python3 tools/patch-dxmt-x64-swapchain-entry.py
-        python3 tools/patch-dxmt-texture-limit.py
-        python3 tools/patch-dxmt-internal-texture-limit.py
-        python3 tools/patch-dxmt-view-private-ref.py
-        python3 tools/patch-dxmt-lsfg.py
-        python3 tools/patch-dxmt-frames-made.py
-        python3 tools/patch-dxmt-d3d11-fault-info.py
-        python3 tools/patch-airconv-sm50-lean.py
-        python3 tools/patch-winemetal-layout.py
-        python3 tools/patch-winemetal-ios-shared-texture.py
-        python3 tools/patch-winemetal-ram-cap.py
-        python3 tools/patch-airconv-float-experiments.py
-        python3 tools/patch-airconv-ld-bounds.py
-        python3 tools/patch-airconv-uav-store-bounds.py
-        python3 tools/patch-winemetal-lum-probe.py
-        python3 tools/patch-winemetal-readback-census.py
-        python3 tools/patch-winemetal-probe-safe-read.py
-        python3 tools/patch-winemetal-sampler-reduction.py
-        python3 tools/patch-winemetal-pso-warm.py
-        python3 tools/patch-winemetal-sc-native.py
-        python3 tools/patch-winemetal-null-fragment.py
-        python3 tools/patch-winemetal-mtl-tex-fail.py
-        python3 tools/patch-winemetal-gpu-error-info.py
-        python3 tools/patch-winemetal-gpu-span.py
-        python3 tools/patch-airconv-gow-experiments.py
-        python3 tools/patch-airconv-gs-input-siv.py
-        python3 tools/patch-airconv-dec3n.py
-        python3 tools/patch-airconv-d9-psize-topology.py
-        python3 tools/patch-airconv-gs-instance-id.py
-        python3 tools/patch-winemetal-gpu-trace.py
-        python3 tools/patch-winemetal-gpu-stall.py
-        python3 tools/patch-winemetal-ctl-gpu-time-wow64.py
-        python3 tools/patch-winemetal-rp-lean.py
-        python3 tools/patch-winemetal-fps-cap.py
-        python3 tools/patch-winemetal-frame-ring.py
-        python3 tools/patch-winemetal-gl-present.py
-        python3 tools/patch-winemetal-rp-store.py
-        python3 tools/patch-winemetal-heap-untracked.py
-        python3 tools/patch-winemetal-cache-spi-weak.py
-        python3 tools/patch-winemetal-framegen-ios26.py
-        python3 tools/patch-winemetal-framegen-live.py
-        python3 tools/patch-winemetal-pause-inactive.py
-        python3 tools/patch-winemetal-present-fx.py
-        python3 tools/patch-winemetal-lsfg-pacing.py
-        python3 tools/patch-winemetal-vt-interp.py
-        python3 tools/patch-winemetal-frames-made.py
-    - name: Identify the Xcode toolchain
-      shell: bash
-      run: |
-        echo "build=$(xcodebuild -version | tail -1 | awk '{print $NF}')" >> "$GITHUB_OUTPUT"
-      id: xcode
-    - uses: actions/cache/restore@v4
-      id: llvm_cache
-      with:
-        path: |-
-          toolchains/llvm-project/llvm/include
-          toolchains/llvm-ios-build/include
-          toolchains/llvm-ios-build/lib/*.a
-        key: bcd-1000-llvm-15-ios-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}
-    - name: Build LLVM 15.0.7 for iOS (two-stage, per build/dxmt-ios/README.md)
-      continue-on-error: true
-      shell: bash
-      run: |
-        git clone --depth 1 --branch llvmorg-15.0.7 \
-          https://github.com/llvm/llvm-project.git toolchains/llvm-project
-        # README: Apple ld rejects --gc-sections; make the Darwin branch cover iOS
-        sed -i '' 's/MATCHES "Darwin"/MATCHES "Darwin|iOS"/' \
-          toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake
-        grep -n 'Darwin|iOS' toolchains/llvm-project/llvm/cmake/modules/AddLLVM.cmake | head
-        # The same for -Wl,-z,defs on shared libraries (libLTO.dylib): Xcode 27's ld refuses "-z" (build 672, the M5 Max);
-        # older Xcode ignored it. Static libraries, the ones DXMT links, are not affected.
-        sed -i '' 's/CMAKE_SYSTEM_NAME MATCHES "Darwin|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/CMAKE_SYSTEM_NAME MATCHES "Darwin|iOS|FreeBSD|OpenBSD|DragonFly|AIX|SunOS|OS390"/' \
-          toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake
-        grep -n 'Darwin|iOS|FreeBSD' toolchains/llvm-project/llvm/cmake/modules/HandleLLVMOptions.cmake | head
-
-        # stage 1: host llvm-tblgen only (use Xcode clang, not brew's newer one)
-        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-host-build -G Ninja \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-          -DLLVM_TARGETS_TO_BUILD="" -DLLVM_INCLUDE_TESTS=Off \
-          -DLLVM_INCLUDE_EXAMPLES=Off -DLLVM_INCLUDE_BENCHMARKS=Off \
-          > "$GITHUB_WORKSPACE/llvm-host-cfg.log" 2>&1
-        cmake --build toolchains/llvm-host-build --target llvm-tblgen \
-          -j"$(sysctl -n hw.ncpu)" > "$GITHUB_WORKSPACE/llvm-host-build.log" 2>&1
-
-        # stage 2: iOS target libs, reusing host tblgen
-        cmake -S toolchains/llvm-project/llvm -B toolchains/llvm-ios-build -G Ninja \
-          -DCMAKE_SYSTEM_NAME=iOS \
-          -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
-          -DCMAKE_OSX_ARCHITECTURES=arm64 \
-          -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-          -DLLVM_TABLEGEN="$GITHUB_WORKSPACE/toolchains/llvm-host-build/bin/llvm-tblgen" \
-          -DCMAKE_MACOSX_BUNDLE=OFF \
-          -DLLVM_BUILD_UTILS=Off -DLLVM_BUILD_TOOLS=Off \
-          -DLLVM_TARGETS_TO_BUILD="" \
-          -DLLVM_INCLUDE_TESTS=Off -DLLVM_INCLUDE_EXAMPLES=Off \
-          -DLLVM_INCLUDE_BENCHMARKS=Off -DLLVM_INCLUDE_UTILS=Off \
-          -DLLVM_ENABLE_TERMINFO=Off -DLLVM_ENABLE_LIBXML2=Off \
-          -DLLVM_ENABLE_ZSTD=Off -DLLVM_ENABLE_ZLIB=Off \
-          > "$GITHUB_WORKSPACE/llvm-ios-cfg.log" 2>&1
-        cmake --build toolchains/llvm-ios-build -j"$(sysctl -n hw.ncpu)" \
-          > "$GITHUB_WORKSPACE/llvm-ios-build.log" 2>&1
-      if: (steps.llvm_cache.outputs.cache-hit != 'true')
-    - name: Verify LLVM iOS build
-      shell: bash
-      run: |
-        set +e
-        shopt -s nullglob
-        LIBS=(toolchains/llvm-ios-build/lib/*.a)
-        N=${#LIBS[@]}
-        echo "llvm-ios-build static libs: $N"
-        echo "::notice::llvm-ios-build has $N static libs"
-        echo "-- toolchains tree --"
-        ls -la toolchains 2>&1 | head -20
-        ls -la toolchains/llvm-ios-build 2>&1 | head -20
-        if [ "$N" -lt 5 ]; then
-          for L in llvm-host-cfg llvm-host-build llvm-ios-cfg llvm-ios-build; do
-            if [ -f "$L.log" ]; then
-              T=$(tail -n 30 "$L.log" | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
-              echo "::error::$L.log tail :: $T"
-            else
-              echo "::error::$L.log MISSING"
-            fi
-          done
-          exit 1
-        fi
-    - uses: actions/cache/save@v4
-      if: (steps.llvm_cache.outputs.cache-hit != 'true')
-      with:
-        path: |-
-          toolchains/llvm-project/llvm/include
-          toolchains/llvm-ios-build/include
-          toolchains/llvm-ios-build/lib/*.a
-        key: bcd-1000-llvm-15-ios-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}
-    - name: Build dxmt-ios
-      shell: bash
-      run: |
-        set +e
-        bash build/dxmt-ios/build.sh
-        rc=$?
-        if [ "$rc" -ne 0 ]; then
-          for f in build/dxmt-ios/obj/*.err; do
-            [ -s "$f" ] || continue
-            grep -q "error:" "$f" || continue
-            echo "===== $f ====="
-            grep -m 10 -B2 -A6 "error:" "$f"
-          done
-        fi
-        exit "$rc"
-    - name: Combine DXMT + LLVM into libdxmt_combined.a
-      shell: bash
-      run: |
-        cd build/dxmt-ios
-        xcrun -sdk iphoneos libtool -static -o libdxmt_combined.a \
-          obj/*.o "$GITHUB_WORKSPACE"/toolchains/llvm-ios-build/lib/*.a
-        cp libdxmt_combined.a "$GITHUB_WORKSPACE/app/Madeira/"
-        echo "::notice::libdxmt_combined.a $(wc -c < libdxmt_combined.a | tr -d ' ') bytes"
-    - name: Collect dxmt-lib
-      shell: bash
-      run: |
-        tar -czf "$RUNNER_TEMP/dxmt-lib.tgz" app/Madeira/libdxmt_combined.a
-    - uses: actions/upload-artifact@v4
-      with:
-        name: dxmt-lib
-        path: ${{ runner.temp }}/dxmt-lib.tgz
-        retention-days: 1
-        compression-level: 0
-        if-no-files-found: error
-    - name: Show compiler failures
-      if: failure()
-      shell: bash
-      run: |
-        for f in *.log; do
-          [ -f "$f" ] || continue
-          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
-        done
-        df -h .
-  pairing:
-    runs-on: macos-26-intel
-    timeout-minutes: 360
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - name: Check the iPad SDK
-      shell: bash
-      run: |
-        xcodebuild -version
-        xcrun --sdk iphoneos --show-sdk-version
-    - name: Build libmadeira_rppairing.a (Built-in StikJIT pairing)
-      shell: bash
-      run: |
-        set -euo pipefail
-        command -v rustup >/dev/null || { echo "::error::rustup is not available on this runner"; exit 1; }
-        rustup target add aarch64-apple-ios
-        bash build/rppairing-ios/build.sh
-    - name: Collect pairing-lib
-      shell: bash
-      run: |
-        tar -czf "$RUNNER_TEMP/pairing-lib.tgz" app/Madeira/libmadeira_rppairing.a app/Madeira/legal/LICENSES-rppairing-crates.txt
-    - uses: actions/upload-artifact@v4
-      with:
-        name: pairing-lib
-        path: ${{ runner.temp }}/pairing-lib.tgz
-        retention-days: 1
-        compression-level: 0
-        if-no-files-found: error
-    - name: Show compiler failures
-      if: failure()
-      shell: bash
-      run: |
-        for f in *.log; do
-          [ -f "$f" ] || continue
-          grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
-        done
-        df -h .
   archive:
     runs-on: macos-26-intel
     timeout-minutes: 360
@@ -781,18 +359,44 @@ jobs:
       with:
         name: wine-libs
         path: ${{ runner.temp }}/inputs
-    - uses: actions/download-artifact@v4
-      with:
-        name: fex-libs
-        path: ${{ runner.temp }}/inputs
-    - uses: actions/download-artifact@v4
-      with:
-        name: dxmt-lib
-        path: ${{ runner.temp }}/inputs
-    - uses: actions/download-artifact@v4
-      with:
-        name: pairing-lib
-        path: ${{ runner.temp }}/inputs
+    - name: Retrieve the unchanged components from the parallel build
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        source_run=51762891857
+        source_sha=b8b8e8dbcb7b8ba40a5261ffaffcdbb30518b7c7
+        repo="repos/$GITHUB_REPOSITORY"
+        test "$(gh api "$repo/actions/runs/$source_run" --jq .head_sha)" = "$source_sha"
+        test "$(gh api "$repo/compare/$source_sha...$GITHUB_SHA" --jq '.files[].filename')" = .github/workflows/build-patched.yml
+        mkdir -p "$RUNNER_TEMP/inputs"
+        for component in fex-libs pairing-lib dxmt-lib; do
+          case "$component" in
+            fex-libs) job=fex ;;
+            pairing-lib) job=pairing ;;
+            dxmt-lib) job=dxmt ;;
+          esac
+          info=
+          for ((attempt=0; attempt<120; attempt++)); do
+            info=$(gh api "$repo/actions/runs/$source_run/artifacts" \
+              --jq ".artifacts[] | select(.name == \"$component\" and (.expired | not)) | [.id, .digest] | @tsv")
+            [[ -z "$info" ]] || break
+            status=$(gh api "$repo/actions/runs/$source_run/jobs" \
+              --jq ".jobs[] | select(.name == \"$job\") | .conclusion")
+            case "$status" in
+              ''|null|success) sleep 20 ;;
+              *) echo "::error::$job did not finish successfully ($status)"; exit 1 ;;
+            esac
+          done
+          [[ -n "$info" ]]
+          read -r id digest <<< "$info"
+          zip="$RUNNER_TEMP/$component.zip"
+          gh api "$repo/actions/artifacts/$id/zip" > "$zip"
+          echo "${digest#sha256:}  $zip" | shasum -a 256 -c -
+          unzip -p "$zip" "$component.tgz" > "$RUNNER_TEMP/inputs/$component.tgz"
+          tar -tzf "$RUNNER_TEMP/inputs/$component.tgz" >/dev/null
+        done
     - name: Restore native link inputs
       shell: bash
       run: |
@@ -996,8 +600,4 @@ jobs:
           grep -m 5 -Ei 'fatal error|(^|: )error:|failed:|cmake error|no space left|not found' "$f" | cut -c1-350 || true
         done
         df -h .
-    needs:
-    - wine
-    - fex
-    - dxmt
-    - pairing
+    needs: wine
