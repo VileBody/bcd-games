@@ -2522,7 +2522,14 @@ done:
 void abort_thread( int status )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
-    if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+    if (InterlockedDecrement( &nb_threads ) <= 0)
+    {
+#ifdef WINE_IOS
+        extern void ios_trace_zero_exit( const char *, HANDLE, int );
+        ios_trace_zero_exit( "abort_thread/last", NtCurrentProcess(), status );
+#endif
+        abort_process( status );
+    }
     pthread_exit_wrapper( status );
 }
 

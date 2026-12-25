@@ -3701,7 +3701,7 @@ static uint64_t ios_unw_image_below( uint64_t pc, unsigned long long *size_out )
     return 0;
 }
 
-static void ios_unwind_dump( uint64_t rip, const uint64_t *gregs, const char *tag )
+static void ios_unwind_dump( uint64_t rip, const uint64_t *gregs, const char *tag, BOOL frames_only )
 {
     extern unsigned long long ios_jit_module_base_for_va( unsigned long long va, unsigned long long *size_out );
     uint64_t regs[16], rsp, pc, lo, hi, prev_pc = 0, prev_rsp = 0;
@@ -3762,6 +3762,7 @@ static void ios_unwind_dump( uint64_t rip, const uint64_t *gregs, const char *ta
          * subject object lives (in the Book of the Dead chain, the FILE* is in
          * rbx). Volatile registers are gone by the time we fault, so these are
          * the only object pointers we can ever name. */
+        if (!frames_only)
         {
             int k, shown = 0;
             dprintf( 2, "[unwind] %s ml662 #%02d nv: rbx=%llx rbp=%llx rsi=%llx rdi=%llx "
@@ -4454,6 +4455,30 @@ static void ios_exiting_record( void *peb, LONG code )
     __atomic_store_n( &ios_exiting_tab[i].peb, peb, __ATOMIC_RELEASE );
 }
 
+/* One Windows image's zero-code exits, without enabling syscall tracing. */
+void ios_trace_zero_exit( const char *origin, HANDLE handle, int status )
+{
+    const char *image;
+    const UNICODE_STRING *path;
+    const uint64_t *state;
+    unsigned long long pid, tid;
+    TEB *teb;
+
+    if (status || !(image = getenv( "MADEIRA_EXIT_TRACE_EXE" )) || !*image) return;
+    teb = NtCurrentTeb();
+    if (!teb || !teb->Peb || !teb->Peb->ProcessParameters) return;
+    path = &teb->Peb->ProcessParameters->ImagePathName;
+    if (!ios_image_name_is( path->Buffer, path->Length / sizeof(WCHAR), image )) return;
+
+    pid = HandleToULong( teb->ClientId.UniqueProcess );
+    tid = HandleToULong( teb->ClientId.UniqueThread );
+    dprintf( 2, "[exit-trace] pid=%04llx tid=%04llx via=%s handle=%p status=0\n",
+             pid, tid, origin, handle );
+    if (!teb->ChpeV2CpuAreaInfo) return;
+    state = *(const uint64_t **)((char *)teb->ChpeV2CpuAreaInfo + 0x30);
+    if (state) ios_unwind_dump( state[0x18 / sizeof(*state)], state + 0x20 / sizeof(*state), "exit-trace", TRUE );
+}
+
 /* 1 and the status a process gave ExitProcess, if it is exiting; 0 otherwise. */
 int ios_exiting_status( void *peb, LONG *code )
 {
@@ -4575,7 +4600,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
                      * (and as the fallback when .pdata is missing or the guest
                      * stack is too damaged to walk). */
                     ios_dump_std_handles( "at-terminate" );
-                    ios_unwind_dump( rip, gregs, "term" );
+                    ios_unwind_dump( rip, gregs, "term", FALSE );
                     /* rsp: prefer a greg inside the cpuarea's recorded range,
                      * but the live FEX stack can differ (seq-3656 run: rsp
                      * pair 0x1613ffxxx vs recorded [0x1514a0000..0x1514e0000])
@@ -4738,6 +4763,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
     if (self)
     {
 #ifdef WINE_IOS
+        ios_trace_zero_exit( "NtTerminateProcess/self", handle, exit_code );
         if (!handle) *exiting_flag = TRUE;
         else if (*exiting_flag) exit_process( exit_code );
         else abort_process( exit_code );
