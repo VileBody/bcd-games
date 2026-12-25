@@ -1,4 +1,4 @@
-name: Build BCD guest memory write test
+name: Build BCD guest memory write trace
 on:
   push:
     branches:
@@ -167,7 +167,9 @@ jobs:
         bash build/ntdll-unix/build.sh virtual
         bash build/wineserver/build.sh process
         xcrun nm -gU app/Madeira/libntdll_unix.a | grep ' _ios_write_guest_process_memory$' > /dev/null
-        grep -aFq 'MADEIRA_GUEST_VM_WRITE' app/Madeira/libwineserver.a
+        grep -aFq 'MADEIRA_GUEST_VM_WRITE_TEST_TRACE' app/Madeira/libwineserver.a
+        grep -aFq 'guest-page-check' app/Madeira/libntdll_unix.a
+        grep -aFq 'guest-mach-write' app/Madeira/libntdll_unix.a
         bash build/stage-licenses.sh
 
     - name: StikJIT interface for the runner's Swift
@@ -290,14 +292,14 @@ jobs:
         PY2
 
         mkdir -p output
-        ipa="$GITHUB_WORKSPACE/output/BCD-Guest-VMWrite-Test.ipa"
+        ipa="$GITHUB_WORKSPACE/output/BCD-Guest-VMWrite-Trace.ipa"
         (cd "$staging" && ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent Payload "$ipa")
         python3 tools/verify-fc5-vmwrite-ipa.py "$RUNNER_TEMP/base.ipa" "$ipa" "$GITHUB_SHA"
-        (cd output && shasum -a 256 BCD-Guest-VMWrite-Test.ipa > BCD-Guest-VMWrite-Test.ipa.sha256)
+        (cd output && shasum -a 256 BCD-Guest-VMWrite-Trace.ipa > BCD-Guest-VMWrite-Trace.ipa.sha256)
 
     - uses: actions/upload-artifact@v4
       with:
-        name: BCD-Guest-VMWrite-Test
+        name: BCD-Guest-VMWrite-Trace
         path: output/
         retention-days: 7
         compression-level: 0

@@ -5,7 +5,7 @@
 typedef LONG (WINAPI *write_virtual_memory)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
 static const LONG access_denied = (LONG)0xc0000022u;
 
-static BOOL read_address(HANDLE target, uintptr_t *address, SIZE_T *page_size)
+static BOOL read_address(HANDLE target, uintptr_t *address, SIZE_T *page_size, uintptr_t *executable)
 {
     ULONGLONG deadline = GetTickCount64() + 20000;
     while (GetTickCount64() < deadline)
@@ -13,13 +13,14 @@ static BOOL read_address(HANDLE target, uintptr_t *address, SIZE_T *page_size)
         FILE *ready = fopen("BcdVmWriteReady.bin", "rb");
         if (ready)
         {
-            uintptr_t values[2];
+            uintptr_t values[3];
             BOOL read = fread(values, sizeof(values), 1, ready) == 1;
             fclose(ready);
             if (read)
             {
                 *address = values[0];
                 *page_size = values[1];
+                *executable = values[2];
                 return TRUE;
             }
         }
@@ -69,7 +70,8 @@ int main(void)
     DWORD child_result;
     uintptr_t address;
     SIZE_T page_size;
-    if (!read_address(child.hProcess, &address, &page_size))
+    uintptr_t executable;
+    if (!read_address(child.hProcess, &address, &page_size, &executable))
     {
         if (GetExitCodeProcess(child.hProcess, &child_result))
             fprintf(log, "FAIL target did not report its buffer, exit=%lu\n", child_result);
@@ -116,6 +118,20 @@ int main(void)
     }
     else fputs("FAIL writer buffer allocation\n", log);
 
+    DWORD previous_protection;
+    BOOL exec_check = FALSE;
+    if (VirtualProtectEx(child.hProcess, (void *)executable, page_size,
+                         PAGE_EXECUTE_READWRITE, &previous_protection))
+    {
+        fputs("PAGE_EXECUTE_READWRITE protect: ok\n", log);
+        bytes = 0;
+        status = write_memory(child.hProcess, (void *)executable, sample, sizeof(sample), &bytes);
+        fprintf(log, "PAGE_EXECUTE_READWRITE write: status=0x%08lx bytes=%zu\n",
+                (unsigned long)(ULONG)status, bytes);
+        exec_check = status == (LONG)0x8000000du && bytes == 0;
+    }
+    else fprintf(log, "PAGE_EXECUTE_READWRITE protect: error=%lu\n", GetLastError());
+
     HANDLE verify = CreateFileW(L"BcdVmWriteVerify.flag", GENERIC_WRITE, FILE_SHARE_READ,
                                 NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (verify != INVALID_HANDLE_VALUE) CloseHandle(verify);
@@ -126,7 +142,7 @@ int main(void)
         goto done;
     }
     fprintf(log, "target verification: exit=%lu\n", child_result);
-    result = !(writable && rights && protected && foreign && child_result == 0);
+    result = !(writable && rights && protected && foreign && exec_check && child_result == 0);
 done:
     if (WaitForSingleObject(child.hProcess, 1000) == WAIT_TIMEOUT) TerminateProcess(child.hProcess, 25);
     CloseHandle(child.hProcess);

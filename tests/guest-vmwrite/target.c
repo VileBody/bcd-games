@@ -10,7 +10,10 @@ int main(void)
     SIZE_T page_size = info.dwPageSize;
     volatile unsigned char *buffer = VirtualAlloc(NULL, 2 * page_size,
                                                   MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!buffer) return 20;
+    volatile unsigned char *executable = VirtualAlloc(NULL, page_size,
+                                                      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buffer || !executable) return 20;
+    memset((void *)executable, 0x22, page_size);
     memset((void *)buffer, 0x11, 2 * page_size);
 
     DWORD previous;
@@ -18,7 +21,7 @@ int main(void)
         return 21;
 
     /* All files used by the pair are in the test directory. */
-    const uintptr_t ready_values[] = {(uintptr_t)buffer, (uintptr_t)page_size};
+    const uintptr_t ready_values[] = {(uintptr_t)buffer, (uintptr_t)page_size, (uintptr_t)executable};
     FILE *ready = fopen("BcdVmWriteReady.bin", "wb");
     if (!ready) return 22;
     BOOL ready_written = fwrite(ready_values, sizeof(ready_values), 1, ready) == 1;
@@ -35,5 +38,10 @@ int main(void)
         if (buffer[index] != (unsigned char)(0x4b + index)) return 23;
     for (SIZE_T index = 8; index < 2 * page_size; ++index)
         if (buffer[index] != 0x11) return 24;
+    MEMORY_BASIC_INFORMATION mapping;
+    if (!VirtualQuery((const void *)executable, &mapping, sizeof(mapping)) ||
+        mapping.Protect != PAGE_EXECUTE_READWRITE) return 26;
+    for (SIZE_T index = 0; index < page_size; ++index)
+        if (executable[index] != 0x22) return 27;
     return 0;
 }

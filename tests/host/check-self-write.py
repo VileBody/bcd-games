@@ -434,6 +434,14 @@ static void test_log( void )   /* a fresh process: the log's counters start at 0
     for (i = 0; i < 20; i++) nw( P(10), 4 );                                     /* stopped at once: noted while room */
 }
 
+static unsigned int guest_write( unsigned int pid, const void *peb, char *addr, const char *expected_stage )
+{
+    const char *stage = NULL;
+    unsigned int status = ios_write_guest_process_memory( pid, peb, addr, data, 8, &stage );
+    T( stage && !strcmp( stage, expected_stage ) );
+    return status;
+}
+
 static void test_guest_write( void )
 {
     sigset_t sigset;
@@ -446,32 +454,37 @@ static void test_guest_write( void )
     layout( 4, 1, RW );
     layout( 5, 1, RO );
 
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == STATUS_SUCCESS );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-view" ) == STATUS_SUCCESS );
     T( !memcmp( P(4), data, 8 ) );
-    T( ios_write_guest_process_memory( 0x30, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
-    T( ios_write_guest_process_memory( 0x31, &pebs[0], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(3), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(5), data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    T( guest_write( 0x30, &pebs[1], P(4), "guest-view" ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( guest_write( 0x31, &pebs[0], P(4), "guest-view" ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( guest_write( 0x31, &pebs[1], P(3), "guest-view" ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( guest_write( 0x31, &pebs[1], P(5), "guest-page-check" ) == (unsigned int)STATUS_PARTIAL_COPY );
     char tail = P(5)[-1];
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(5) - 1, data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    T( guest_write( 0x31, &pebs[1], P(5) - 1, "guest-page-check" ) == (unsigned int)STATUS_PARTIAL_COPY );
     T( P(5)[-1] == tail );
     layout( 4, 1, RW | VPROT_GUARD );
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-page-check" ) == (unsigned int)STATUS_PARTIAL_COPY );
     layout( 4, 1, RWX );
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_PARTIAL_COPY );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-page-check" ) == (unsigned int)STATUS_PARTIAL_COPY );
     layout( 4, 1, RW );
+    P(4)[0] = 0x6b;
+    T( !mprotect( P(4), HPG, PROT_READ ) );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-mach-write" ) == (unsigned int)STATUS_PARTIAL_COPY );
+    T( P(4)[0] == 0x6b );
+    host( 1 );
     private_flags = IOS_VIEW_QUARANTINED;
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-view" ) == (unsigned int)STATUS_ACCESS_DENIED );
     private_flags = 0;
     ios_fex_arena_base_unix = (ULONG_PTR)P(4);
     ios_fex_arena_end_unix = (ULONG_PTR)P(5);
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-view" ) == (unsigned int)STATUS_ACCESS_DENIED );
     ios_fex_arena_base_unix = ios_fex_arena_end_unix = 0;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_RETRY );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-view" ) == (unsigned int)STATUS_RETRY );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     private_owner = &pebs[0];
-    T( ios_write_guest_process_memory( 0x31, &pebs[1], P(4), data, 8 ) == (unsigned int)STATUS_ACCESS_DENIED );
+    T( guest_write( 0x31, &pebs[1], P(4), "guest-view" ) == (unsigned int)STATUS_ACCESS_DENIED );
 }
 
 int main( int argc, char **argv )

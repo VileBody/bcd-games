@@ -34460,7 +34460,7 @@ static int ios_self_write_private_view( const char *addr, SIZE_T size )
  * under the same lock that guards view removal and reuse. Never change host page protections.
  * The server must not wait for virtual_mutex: a guest can hold it during a server request. */
 unsigned int ios_write_guest_process_memory( unsigned int target_pid, const void *target_peb, char *addr,
-                                             const void *buffer, data_size_t size )
+                                             const void *buffer, data_size_t size, const char **stage )
 {
     const BYTE required = VPROT_COMMITTED | VPROT_WRITE;
     const BYTE forbidden = VPROT_GUARD | VPROT_EXEC | VPROT_WRITEWATCH;
@@ -34468,6 +34468,7 @@ unsigned int ios_write_guest_process_memory( unsigned int target_pid, const void
     unsigned int status = STATUS_ACCESS_DENIED;
     ULONG_PTR first = (ULONG_PTR)addr, page, end;
 
+    *stage = "guest-view";
     if (!target_pid || !size || size > ~(ULONG_PTR)0 - first) return status;
     end = first + size;
     if (ios_fex_arena_base_unix && first < ios_fex_arena_end_unix && end > ios_fex_arena_base_unix)
@@ -34478,6 +34479,7 @@ unsigned int ios_write_guest_process_memory( unsigned int target_pid, const void
     if (!view || view->ios_owner_pid != target_pid) goto done;
 
     status = STATUS_PARTIAL_COPY;
+    *stage = "guest-page-check";
     for (page = first & ~page_mask;; page += page_mask + 1)
     {
         BYTE vprot = get_page_vprot( (const void *)page );
@@ -34485,8 +34487,12 @@ unsigned int ios_write_guest_process_memory( unsigned int target_pid, const void
         if (end - page <= page_mask + 1) break;
     }
 
+    *stage = "guest-mach-write";
     if (!mach_vm_write( mach_task_self(), first, (vm_offset_t)buffer, size ))
+    {
+        *stage = "guest-view";
         status = STATUS_SUCCESS;
+    }
 
 done:
     pthread_mutex_unlock( &virtual_mutex );
