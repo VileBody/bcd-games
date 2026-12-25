@@ -1,0 +1,299 @@
+name: Build the Far Cry 5 Wine write diagnostic
+on:
+  push:
+    branches:
+      - codex/farcry5-vmwrite-trace
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+env:
+  LC_ALL: C
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+jobs:
+  archive:
+    runs-on: macos-26-intel
+    timeout-minutes: 100
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Check out the pinned runtime sources
+      run: bash tools/checkout-bcd1000-dependencies.sh wine FEX dxmt
+
+    - name: Install newer bison (macOS ships an ancient 2.3)
+      run: |
+        brew install bison
+        echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+    - name: Use preinstalled LLVM 20 and the matching LLD bottle
+      shell: bash
+      run: |
+        set -euo pipefail
+        llvm="$(brew --prefix llvm@20)/bin"
+        lld="$(brew --prefix lld@20)/bin"
+        test -x "$llvm/llvm-dlltool"
+        "$llvm/clang" --version
+        if [[ ! -x "$lld/lld-link" ]]; then
+          brew fetch --bottle-tag=sonoma lld@20
+          bottle="$(brew --cache --bottle-tag=sonoma lld@20)"
+          test -s "$bottle"
+          brew install --ignore-dependencies "$bottle"
+        fi
+        "$lld/lld-link" --version
+        printf '%s\n' "$llvm" "$lld" >> "$GITHUB_PATH"
+    - name: Work around wine's uncommitted arm64ec_x64_export_iat.c
+      shell: bash
+      run: |
+        F=wine/dlls/ntdll/arm64ec_x64_export_iat.c
+        if [ -f "$F" ]; then
+          echo "::notice::$F is present upstream now -- this step can go"
+        else
+          printf '/* placeholder: see build-ipa.yml; PE-side only, never compiled here */\n' > "$F"
+          echo "::warning::$F missing from the wine fork -- empty placeholder written for makedep"
+        fi
+        # dlls/ntdll/unix/sync.c includes build/madeira_cfg.h BEFORE config.h,
+        # on purpose (ml1122: Wine's headers ban strncpy by macro). makedep
+        # treats that ordering as fatal, so configure never writes a
+        # Makefile. Upstream builds from a long-configured tree and never
+        # meets it. Make that one sanity check a warning.
+        MD=wine/tools/makedep.c
+        python3 - "$MD" <<'PYEOF'
+        import sys
+        p = sys.argv[1]
+        s = open(p).read()
+        old = 'fatal_error( "%s must be included before other headers\\n", file->name );'
+        new = ('fprintf( stderr, "%s:%d: warning: %s must be included before other headers '
+               '(madeira-bcd CI: not fatal)\\n", input_file_name, input_line, file->name );')
+        if new in s:
+            print("makedep: already patched")
+        elif s.count(old) == 1:
+            open(p, "w").write(s.replace(old, new))
+            print("makedep: config.h ordering check is now a warning")
+        else:
+            print("::error::makedep.c anchor not found -- wine moved, review this step")
+            sys.exit(1)
+        # The WoW64 series' wine (125hz pr/wow64-core) includes Madeira's
+        # iOS shim headers (ios_fastsync.h, ios_srv_stats.h, ...) by bare
+        # name; the iOS builds find them with -I build/ntdll-unix/shims,
+        # makedep does not and stops configure. They are outside the tree
+        # like a system header, so skip them the way makedep skips those.
+        s = open(p).read()
+        old = '    if (make->external) return NULL; /* ignore missing files in external libs */\n'
+        new = old + ('    if (!strncmp( source->name, "ios_", 4 )) return NULL;  '
+                     '/* madeira-bcd CI: build/ntdll-unix/shims */\n')
+        if new in s:
+            print("makedep: ios_* shims already skipped")
+        elif s.count(old) == 1:
+            open(p, "w").write(s.replace(old, new))
+            print("makedep: missing ios_* shim headers are skipped")
+        else:
+            print("::error::makedep.c external-lib anchor not found -- wine moved, review this step")
+            sys.exit(1)
+        PYEOF
+    - name: Configure the Wine host tool generator
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd wine
+        mkdir -p build-native/tools/winebuild
+        cd build-native
+        ../configure --enable-win64 --disable-tests \
+          > "$GITHUB_WORKSPACE/wine-native-configure.log" 2>&1 \
+          || tail -n 25 "$GITHUB_WORKSPACE/wine-native-configure.log"
+        test -x tools/makedep
+
+    - name: Configure wine (build-macos, cross)
+      run: |
+        cd wine
+        mkdir -p build-macos
+        cd build-macos
+        ../configure --enable-win64 --disable-tests \
+          CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0" \
+          CROSSCC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0" \
+          --host=aarch64-apple-darwin --build=x86_64-apple-darwin \
+          --with-wine-tools="$GITHUB_WORKSPACE/wine/build-native" \
+          --without-freetype --without-fontconfig \
+          --without-x --without-opengl --without-vulkan \
+          --without-gnutls --without-pcsclite --without-usb \
+          --without-v4l2 --without-gphoto --without-inotify \
+          --without-sane --without-pulse --without-alsa --without-oss \
+          --without-capi --without-cups --without-krb5 --without-ldap \
+          --without-netapi --without-sdl --without-udev --without-unwind \
+          > "$GITHUB_WORKSPACE/wine-configure.log" 2>&1 || tail -n 25 "$GITHUB_WORKSPACE/wine-configure.log"
+        test -s include/config.h
+
+    - name: Restore the checked libraries and installed BCD runtime
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        artifact() {
+          local id=$1 sha=$2 zip=$3
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$zip"
+          echo "$sha  $zip" | shasum -a 256 -c -
+        }
+        library() {
+          local name=$1 id=$2 sha=$3 zip="$RUNNER_TEMP/$1.zip"
+          artifact "$id" "$sha" "$zip"
+          unzip -p "$zip" "$name.tgz" > "$RUNNER_TEMP/$name.tgz"
+          tar -xzf "$RUNNER_TEMP/$name.tgz"
+        }
+        library wine-libs 17843963587 5f11110f47731fb7f6d079b23f4de1ed84a374eeafacdda444446d2ab831a772
+        library fex-libs 17840420916 f9ad57cfc3b144421c0ef390b00fe8438f637e5355ab83559bba570a5a835cbd
+        library dxmt-lib 17844230165 88748562bfe13931815d7b65a600825992315359c33211bde01ef1884aabfcc7
+        library pairing-lib 17839868872 57b1fe901312b56acbd36c2a5e4060acdaac8b1e9cff1dd9f4f5fd72d891b6e1
+
+        artifact 17847935680 b8a4f0859f8cf25cc35ccbfc49015eaa32feacc575856e9780155ad66f32296f "$RUNNER_TEMP/smc.zip"
+        unzip -p "$RUNNER_TEMP/smc.zip" BCD-FarCry5-SMC-61ad2c6.ipa > "$RUNNER_TEMP/base.ipa"
+        echo "ed3c1d8670f89880c54b7cd172f7440bbd6587f4419a8e9aaa4cb96fbb151536  $RUNNER_TEMP/base.ipa" | shasum -a 256 -c -
+        ditto -x -k "$RUNNER_TEMP/base.ipa" "$RUNNER_TEMP/staging"
+        base="$RUNNER_TEMP/staging/Payload/Madeira.app"
+        test "$(/usr/libexec/PlistBuddy -c 'Print MadeiraCommit' "$base/Info.plist")" = e6faaf4071198ce9106a7b3218996e0acab94e50
+        codesign --verify --strict "$base"
+        for name in aarch64-windows arm64ec-windows i386-windows gl vulkan d3d12 soundfont fonts-ja compat x86_64-vcruntime; do
+          ditto "$base/$name" "app/Madeira/$name"
+        done
+
+    - name: Compile only the traced wineserver module
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 tools/patch-fc5-vmwrite-trace.py wine/server/process.c
+        bash build/wineserver/build.sh process
+        grep -aFq 'MADEIRA_FC5_VMWRITE_TRACE' app/Madeira/libwineserver.a
+        bash build/stage-licenses.sh
+
+    - name: StikJIT interface for the runner's Swift
+      shell: bash
+      run: |
+        echo "::notice::$(xcrun swift --version 2>&1 | grep -m1 'Swift version')"
+        python3 tools/stikjit-interface-compat.py app/Frameworks/StikJIT.xcframework
+    - name: Archive (unsigned)
+      shell: bash
+      run: |
+        set +e
+        # madeira-bcd pool-reserve: BCD_POOL_BSS_MB=1152 in the environment (run.sh / local_ci.py pass
+        # it through) compiles JITAllocator.c's exec-time JIT pool reservation in. Unset or 0: the
+        # command is exactly the one before, and the build carries no reservation.
+        pool_bss=()
+        if [ -n "${BCD_POOL_BSS_MB:-}" ] && [ "${BCD_POOL_BSS_MB}" != "0" ]; then
+          pool_bss=("GCC_PREPROCESSOR_DEFINITIONS=\$(inherited) BCD_POOL_BSS_MB=${BCD_POOL_BSS_MB}")
+          echo "::notice::JIT pool reservation compiled in: BCD_POOL_BSS_MB=${BCD_POOL_BSS_MB} (pool-bss)"
+        fi
+        xcodebuild -project app/Madeira.xcodeproj \
+          -scheme Madeira -sdk iphoneos -configuration Debug \
+          CODE_SIGNING_ALLOWED=NO "${pool_bss[@]}" \
+          archive -archivePath build-out/Madeira.xcarchive \
+          > "$GITHUB_WORKSPACE/archive.log" 2>&1
+        rc=$?
+        # A failing xcodebuild buries the diagnostic under a multi-kilobyte
+        # swift-frontend invocation, so surface just the errors.
+        if [ "$rc" -ne 0 ]; then
+          echo "===== compiler errors ====="
+          grep -E "^[^ ].*: (error|fatal error):" "$GITHUB_WORKSPACE/archive.log" | head -30
+          # Linker diagnostics carry no "error:" prefix, so the undefined
+          # symbol list needs matching on its own terms.
+          echo "===== linker diagnostics ====="
+          grep -E "Undefined symbol|^ld: |symbol\(s\) not found|referenced from|duplicate symbol" \
+            "$GITHUB_WORKSPACE/archive.log" | head -40
+          echo "===== failing build commands ====="
+          sed -n '/The following build commands failed/,/failures)/p' \
+            "$GITHUB_WORKSPACE/archive.log" | cut -c1-200 | head -15
+        fi
+        exit "$rc"
+    - name: Verify the macdrv symbols DXMT resolves at runtime
+      shell: bash
+      run: |
+        set +e
+        BIN=$(find build-out/Madeira.xcarchive -type f -path "*/Madeira.app/Madeira" | head -1)
+        if [ -z "$BIN" ]; then
+          echo "::warning::app binary not found in the archive -- skipping export check"
+          exit 0
+        fi
+        echo "binary: $BIN"
+        xcrun dyld_info -exports "$BIN" > exports.txt 2>&1
+        # Show that the tool produced a listing at all. Reading "MISS" off an
+        # exports.txt that actually holds an error message would look exactly
+        # like a stripped symbol, and the whole point of this step is to tell
+        # those two apart.
+        echo "-- dyld_info output: $(wc -l < exports.txt | tr -d ' ') lines --"
+        head -5 exports.txt
+        # Did the setting reach the link at all? Two rounds were lost to
+        # flags that silently never arrived.
+        echo "-- did the linker see the export list? --"
+        grep -c "madeira-exports\|exported_symbol" archive.log 2>/dev/null \
+          | sed "s/^/  archive.log mentions it this many times: /"
+        echo "-- are the definitions even in the binary? (nm) --"
+        nm -gU "$BIN" 2>&1 | grep -i "macdrv\|win_data" | head -10 \
+          || echo "  (nm finds no macdrv symbol -- they are not in the binary at all)"
+        echo "-- every macdrv symbol in the export trie --"
+        grep -i "macdrv\|win_data" exports.txt | head -20
+        MISSING=""
+        for sym in macdrv_functions get_win_data release_win_data \
+                   macdrv_view_create_metal_view macdrv_view_get_metal_layer \
+                   macdrv_view_release_metal_view; do
+          if grep -qE "_$sym\$" exports.txt; then
+            echo "  OK   $sym"
+          else
+            echo "  MISS $sym"; MISSING="$MISSING $sym"
+          fi
+        done
+        if [ -n "$MISSING" ]; then
+          echo "::error::main binary does not export ::$MISSING -- DXMT's dlsym will fail and every D3D11 title renders black"
+          # Was a warning while the cause was unknown. Now that a build with
+          # all six renders, shipping one without them is a regression, and
+          # its only symptom is a black screen that says nothing -- three
+          # days were spent reaching that conclusion once.
+          exit 1
+        else
+          echo "::notice::all six macdrv symbols are exported"
+        fi
+    - name: Check the app for weak C imports newer than its oldest iOS
+      run: python3 tools/check-weak-libsystem.py build-out/Madeira.xcarchive/Products/Applications/Madeira.app
+    - name: Package and verify the update
+      shell: bash
+      run: |
+        set -euo pipefail
+        built=build-out/Madeira.xcarchive/Products/Applications/Madeira.app
+        staging="$RUNNER_TEMP/staging"
+        app="$staging/Payload/Madeira.app"
+        codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/original-entitlements.plist" 2>/dev/null
+        for name in Madeira Madeira.debug.dylib; do
+          if [ -f "$app/$name" ]; then
+            test -f "$built/$name"
+            cp "$built/$name" "$app/$name"
+          fi
+        done
+        if ! grep -aFq 'MADEIRA_FC5_VMWRITE_TRACE' "$app/Madeira"; then
+          grep -aFq 'MADEIRA_FC5_VMWRITE_TRACE' "$app/Madeira.debug.dylib"
+        fi
+        /usr/libexec/PlistBuddy -c "Set :MadeiraCommit $GITHUB_SHA" "$app/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :MadeiraBuilt $(date -u +%Y-%m-%dT%H:%M:%SZ)" "$app/Info.plist"
+        codesign --force --sign - --timestamp=none --generate-entitlement-der \
+          --entitlements "$RUNNER_TEMP/original-entitlements.plist" "$app"
+        codesign --verify --strict "$app"
+        codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/new-entitlements.plist" 2>/dev/null
+        python3 - "$RUNNER_TEMP/original-entitlements.plist" "$RUNNER_TEMP/new-entitlements.plist" <<'PY2'
+        import plistlib
+        import sys
+        from pathlib import Path
+
+        original, updated = (plistlib.loads(Path(name).read_bytes()) for name in sys.argv[1:])
+        assert original == updated, "Sideload entitlements changed"
+        PY2
+
+        mkdir -p output
+        ipa="$GITHUB_WORKSPACE/output/BCD-FarCry5-VMWrite-Trace.ipa"
+        (cd "$staging" && ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent Payload "$ipa")
+        python3 tools/verify-fc5-vmwrite-ipa.py "$RUNNER_TEMP/base.ipa" "$ipa" "$GITHUB_SHA"
+        (cd output && shasum -a 256 BCD-FarCry5-VMWrite-Trace.ipa > BCD-FarCry5-VMWrite-Trace.ipa.sha256)
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: BCD-FarCry5-VMWrite-Trace
+        path: output/
+        retention-days: 7
+        compression-level: 0
+        if-no-files-found: error

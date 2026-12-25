@@ -140,6 +140,9 @@ case "${1:-all}" in
             fi
         done
         ;;
+    process)
+        compile_one "$WINE_SRC/server/process.c" process_ios
+        ;;
     request|main|mach|unicode)
         for entry in "${PATCHED_FILES[@]}"; do
             IFS=: read -r name src old_obj <<< "$entry"
@@ -149,7 +152,7 @@ case "${1:-all}" in
         done
         ;;
     *)
-        echo "Usage: $0 [all|request|main|mach|unicode]"
+        echo "Usage: $0 [all|process|request|main|mach|unicode]"
         exit 1
         ;;
 esac
