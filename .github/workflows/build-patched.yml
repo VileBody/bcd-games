@@ -2,7 +2,7 @@ name: Build BCD 0.1.1000 with Far Cry 5 exit tracing
 'on':
   push:
     branches:
-    - codex/farcry5-exit-trace
+    - codex/farcry5-exit-trace-fallback
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -11,7 +11,7 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: '1'
 jobs:
   wine:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -315,7 +315,7 @@ jobs:
         done
         df -h .
   fex:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -434,7 +434,7 @@ jobs:
         done
         df -h .
   dxmt:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -709,7 +709,7 @@ jobs:
         done
         df -h .
   pairing:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
@@ -748,7 +748,7 @@ jobs:
         done
         df -h .
   archive:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v4
