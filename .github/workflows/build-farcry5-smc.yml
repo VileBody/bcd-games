@@ -1,0 +1,114 @@
+name: Build BCD with the Far Cry 5 JIT invalidation patch
+on:
+  push:
+    branches:
+      - codex/farcry5-smc-granule
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+env:
+  LC_ALL: C
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore the pinned FEX source
+        run: bash tools/checkout-bcd1000-dependencies.sh FEX
+
+      - name: Install the pinned ARM64EC compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake
+          command -v ninja
+          name=llvm-mingw-20260421-ucrt-macos-universal
+          archive="$RUNNER_TEMP/$name.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20260421/$name.tar.xz" -o "$archive"
+          echo "bd85a3975723815cef28dbbd2ca2cb0c926f6b348a12a0453f39f7af273cb3f7  $archive" | shasum -a 256 -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/$name/bin/arm64ec-w64-mingw32-clang++"
+          echo "MINGW=$RUNNER_TEMP/$name/bin" >> "$GITHUB_ENV"
+
+      - name: Rebuild and verify the x64 emulator DLL
+        shell: bash
+        env:
+          FEX_SMC_HOST_GRANULE_BUILD: '1'
+        run: |
+          set -euo pipefail
+          patch=tools/patches/fex-smc-host-granule-61ad2c6.patch
+          echo "aa81c6a0acdb72c50c542d6f09496709a75bf1badf840e4a5e2c16824d0f19da  $patch" | shasum -a 256 -c -
+          bash tools/build-xtajit64.sh
+          dll=app/Madeira/arm64ec-windows/xtajit64.dll
+          grep -aFq 'MADEIRA_FEX_SMC_HOST_GRANULE' "$dll"
+          grep -aFq '[smc-granule]' "$dll"
+          cmp "$dll" app/Madeira/arm64ec-windows/xtajit64-avx.dll
+
+      - name: Download the verified diagnostic BCD base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base_zip="$RUNNER_TEMP/bcd-base.zip"
+          base_ipa="$RUNNER_TEMP/base.ipa"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17844956675/zip" > "$base_zip"
+          echo "10aebe8bf972d9a9bde504f9d8a8a34d62092d895af6ca350518ede92d61af12  $base_zip" | shasum -a 256 -c -
+          unzip -p "$base_zip" BCD-FarCry5-exit-trace.ipa > "$base_ipa"
+          echo "e2aa9e514377cb28ed9c9296eb1c414dadaf08a8447b0fe23f06f94364730c8a  $base_ipa" | shasum -a 256 -c -
+
+      - name: Package and verify the in-place update
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/base.ipa"
+          staging="$RUNNER_TEMP/staging"
+          app="$staging/Payload/Madeira.app"
+          ditto -x -k "$base" "$staging"
+          codesign --verify --strict "$app"
+          codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/original-entitlements.plist" 2>/dev/null
+          for dll in xtajit64.dll xtajit64-avx.dll; do
+            bundled="$app/arm64ec-windows/$dll"
+            rebuilt="app/Madeira/arm64ec-windows/$dll"
+            "$MINGW/llvm-readobj" --coff-exports "$bundled" | awk '$1 == "Name:" { print $2 }' | sort > "$RUNNER_TEMP/old-exports"
+            "$MINGW/llvm-readobj" --coff-exports "$rebuilt" | awk '$1 == "Name:" { print $2 }' | sort > "$RUNNER_TEMP/new-exports"
+            test -s "$RUNNER_TEMP/old-exports"
+            diff -u "$RUNNER_TEMP/old-exports" "$RUNNER_TEMP/new-exports"
+            cp "$rebuilt" "$bundled"
+          done
+
+          /usr/libexec/PlistBuddy -c "Set :MadeiraCommit $GITHUB_SHA" "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :MadeiraBuilt $(date -u +%Y-%m-%dT%H:%M:%SZ)" "$app/Info.plist"
+          codesign --force --sign - --timestamp=none --generate-entitlement-der \
+            --entitlements "$RUNNER_TEMP/original-entitlements.plist" "$app"
+          codesign --verify --strict "$app"
+          codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/new-entitlements.plist" 2>/dev/null
+          python3 - "$RUNNER_TEMP/original-entitlements.plist" "$RUNNER_TEMP/new-entitlements.plist" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          original, updated = (plistlib.loads(Path(name).read_bytes()) for name in sys.argv[1:])
+          assert original == updated, "Sideload entitlements changed"
+          PY
+
+          mkdir -p output
+          ipa="$GITHUB_WORKSPACE/output/BCD-FarCry5-SMC-61ad2c6.ipa"
+          (cd "$staging" && ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent Payload "$ipa")
+          python3 tools/verify-farcry5-smc-ipa.py "$base" "$ipa" "$GITHUB_SHA"
+          cd output
+          shasum -a 256 BCD-FarCry5-SMC-61ad2c6.ipa > BCD-FarCry5-SMC-61ad2c6.ipa.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BCD-FarCry5-SMC-61ad2c6
+          path: output/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
